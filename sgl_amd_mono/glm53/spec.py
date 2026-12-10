@@ -5,12 +5,13 @@ sgl-project/sglang#43949).
 Every covered layer is one launch for the whole decoder layer (``gfx950/kernel.py``):
 the input norm, q_a | kv_a, the q and kv norms, the cache writes, q_b, the indexer
 (on the layers that run it) and its exact top-2048, the sparse MLA, o_proj and its
-TP reduce, the post-attention norm, the router, the routed and shared FP8 experts
-and the MoE TP reduce, adding both outputs to the hidden stream.
+TP reduce, the post-attention norm, the router, the routed and shared experts and
+the MoE TP reduce, adding both outputs to the hidden stream.
 
-The dense layers 0 to 2 run the same launch with their FP8 SwiGLU MLP in place
-of the MoE, on the experts' W8A8 path (per-128 FP8 activations, as SGLang's dense
-FP8 linears). Layer 0 starts from the step's tokens: SGLang's embedding is not run.
+The dense layers 0 to 2 run the same launch with their SwiGLU MLP in place of the
+MoE, on the experts' path. The MLPs are the checkpoint's: FP8 (per-128 FP8
+activations, as SGLang's FP8 linears) or MXFP4 (MXFP4 activations, as SGLang's
+MXFP4 ops). Layer 0 starts from the step's tokens: SGLang's embedding is not run.
 After layer 77 the tail launch runs the final norm, the LM head and the logits'
 all-gather; SGLang's final norm is not run, and its logits processor returns the
 tail's logits (``_get_logits``) and stores the final norm's rows.
@@ -30,7 +31,9 @@ one bf16 rotary table, and the dense layers' MLPs as expert-shaped slices.
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
+from typing import Optional
 
 import msgspec
 import torch
@@ -57,21 +60,41 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.glm53 import HF_CONFIG
 
+logger = logging.getLogger(__name__)
+
 # kernel widths; a step of fewer rows runs at the next width, the rest pad rows (a
 # one-row launch never completes on gfx950)
-WIDTHS = (2, 4, 8)
+WIDTHS = (2, 4, 8, 12, 16)
 ROWS = tuple(range(1, max(WIDTHS) + 1))
-TP_SIZES = (4, 8)
-# the rows a step runs on the kernels at most at this TP size: on MI355X an 8-row
-# launch at TP4 is slower than the model's forward, so wider steps run that
-TP_MAX_ROWS = {4: 4}
+TP_SIZES = (2, 4, 8)
+# the launch widths at a TP size, if not WIDTHS: at TP2 (32 heads, 1024 expert rows a
+# rank) an 8-row MoE's mids and down products outgrow the LDS, and the indexer launch
+# below 4 rows faults, so its steps of 1 to 4 rows run at width 4; at TP4 (16 heads a
+# rank) a 16-row launch outgrows the LDS, so a step past 12 rows runs SGLang's path
+TP_WIDTHS = {2: (4,), 4: (2, 4, 8, 12)}
+# the rows MXFP4 experts on MXFP8 rows (GLM-5.2, the FP4 MFMA) launch up to at a TP
+# size: past them the launches do not beat SGLang's path (100K keys, 4 rows a
+# request, ms a token: TP8 12 rows 3.17 against 3.97, 16 rows 4.11 against 4.13;
+# TP4 12 rows 4.47 against 4.81). A TP size that is not here launches them at every
+# width it has
+NATIVE_FP4_ROWS = {4: 12, 8: 12}
+
+
+def tp_widths(tp: int, native_fp4: bool = False) -> tuple:
+    widths = TP_WIDTHS.get(tp, WIDTHS)
+    if not native_fp4:
+        return widths
+    cap = NATIVE_FP4_ROWS.get(tp, max(widths))
+    return tuple(w for w in widths if w <= cap)
+
+
 # SGLang's DSA cache on ROCm: 64-token pages
 PAGE_SIZE = 64
 TOPK = 2048
 
 
-def _width(rows: int) -> int:
-    return next(w for w in WIDTHS if w >= rows)
+def _width(rows: int, widths: tuple = WIDTHS) -> int:
+    return next(w for w in widths if w >= rows)
 
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
@@ -79,6 +102,9 @@ SGLANG_READS = {
     "srt/arg_groups/fields/*.py": (
         "page_size",
         "enable_hisparse",
+        "enable_lmcache",
+        "enable_flexkv",
+        "disaggregation_decode_enable_offload_kvcache",
         "expert_distribution_recorder_mode",
         "kv_cache_dtype",
         "speculative_algorithm",
@@ -118,6 +144,9 @@ SGLANG_READS = {
         "out_cache_loc",
         "seq_lens",
         "forward_mode",
+    ),
+    # ForwardMode and CaptureHiddenMode, in forward_batch_info.py before forward_mode.py
+    "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
         "is_idle",
     ),
     "srt/model_executor/forward_context.py": (
@@ -176,9 +205,10 @@ NUMERICS = Numerics(
         # A dense layer's MLP (check.dense), every rank's shard summed: its mid against
         # an f32 gate | up on its own FP8 activations, its output against the f32 down
         # projection of its own per-128 FP8 mid, and its distance to an f32 MLP on its
-        # FFN input over SGLang's FP8 MLP's on the same input, less one. 3x the largest
+        # FFN input over SGLang's MLP's on the same input, less one. 3x the largest
         # the serving check measured (TP8, FP8 KV, 1-8 rows, positions to 8.2K: 5.5e-5,
-        # 9.2e-3, 0.036); a down or gate | up scale x2 on one rank fails them.
+        # 9.2e-3, 0.036); a down or gate | up scale x2 on one rank fails them. An MXFP4
+        # MLP reports the last only (serving max 4.4e-3).
         # Its input, the post-attention norm of its FFN input, against SGLang's MLP's
         # input (both bf16): the dense launch's attention, o_proj and residual. 3x
         # the largest the serving check measured (0.029, layer 0 at 108K keys).
@@ -198,12 +228,13 @@ NUMERICS = Numerics(
         "head.logits_vs_fp32.rel": 7.5e-3,
         # The MTP draft (draft.py, check.draft). Its NextN entry x against SGLang's
         # eh_proj on its own enorm | hnorm rows, and against an f32 entry: 3x the
-        # serving check's maxima (TP8, FP8 KV, 1-2 requests, 1K-64K: 4.7e-4, 2.9e-3,
-        # SGLang's own 2.9e-3); the enorm and hnorm weights swapped give 0.58. A draft
-        # decode row attends exactly the seed's valid entries, and the seed SGLang
-        # gets is the draft extend's top-k; a count from the row's position or every
-        # seed row row 0's gives 1-2 and 4-936.
-        "draft.eh.rel": 1.4e-3,
+        # serving check's maxima (TP8, FP8 KV, 1-2 requests, 1K-64K: 4.3e-3 on the
+        # MXFP4 checkpoint, where SGLang's own eh_proj is 4.4e-3 off f32, and 5.5e-4
+        # on the FP8 one; 2.9e-3, SGLang's own 2.9e-3); the enorm and hnorm weights
+        # swapped give 0.58. A draft decode row attends exactly the seed's valid
+        # entries, and the seed SGLang gets is the draft extend's top-k; a count from
+        # the row's position or every seed row row 0's gives 1-2 and 4-936.
+        "draft.eh.rel": 1.3e-2,
         "draft.eh_vs_fp32.rel": 8.8e-3,
         "draft.topk_extra.max_abs": 0.0,
         "draft.seed.max_abs": 0.0,
@@ -236,6 +267,38 @@ def _deadline(key, deadline_s: float, longest_s: int) -> float:
     return min(max(deadline_s, 0.5 * get_device().watchdog_timeout), longest_s)
 
 
+def _quant_reason(quant: dict) -> Optional[str]:
+    """Why the checkpoint's quantization is not one the kernels run, or None: the FP8
+    block-128 checkpoint, or the MXFP4 one (static FP4 weights, dynamic FP4
+    activations, an E8M0 a 32 values). Each layer's tensors are checked as loaded."""
+    method = quant.get("quant_method")
+    if method == "fp8" and list(quant.get("weight_block_size") or ()) == [128, 128]:
+        return None
+    if method == "quark":
+        g = quant.get("global_quant_config") or {}
+
+        def mx(spec: dict, dynamic: bool) -> bool:
+            return (
+                spec.get("dtype") == "fp4"
+                and spec.get("qscheme") == "per_group"
+                and spec.get("group_size") == 32
+                and spec.get("scale_format", "e8m0") == "e8m0"
+                and bool(spec.get("is_dynamic")) == dynamic
+            )
+
+        if mx(g.get("weight") or {}, False) and mx(g.get("input_tensors") or {}, True):
+            return None
+        return (
+            "needs the MXFP4 checkpoint (E2M1 a 32 with an E8M0, dynamic "
+            f"MXFP4 activations), got weight {g.get('weight')!r} input "
+            f"{g.get('input_tensors')!r}"
+        )
+    return (
+        "needs the FP8 block-128 or the MXFP4 checkpoint, got "
+        f"{method!r} {quant.get('weight_block_size')!r}"
+    )
+
+
 def _config_disable_reasons(cfg, hf_config) -> list[str]:
     reasons = [
         f"needs GLM-5.3's {key} = {want!r}, got {getattr(hf_config, key, None)!r}"
@@ -261,14 +324,13 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
         or cfg.speculative_num_draft_tokens != cfg.speculative_num_steps + 1
     ):
         reasons.append("MTP verifies one draft chain: topk 1, draft tokens = steps + 1")
-    quant = getattr(hf_config, "quantization_config", None) or {}
-    if quant.get("quant_method") != "fp8" or list(
-        quant.get("weight_block_size") or ()
-    ) != [128, 128]:
-        reasons.append(
-            "needs the FP8 block-128 checkpoint, got "
-            f"{quant.get('quant_method')!r} {quant.get('weight_block_size')!r}"
-        )
+    # HiCache keeps SGLang's device DSA pool and loads a layer before its getters
+    # return; the other offloads are untested
+    if cfg.enable_lmcache or cfg.enable_flexkv or cfg.disaggregation_decode_enable_offload_kvcache:  # fmt: skip
+        reasons.append("KV offload other than HiCache")
+    why = _quant_reason(getattr(hf_config, "quantization_config", None) or {})
+    if why is not None:
+        reasons.append(why)
     if importlib.util.find_spec("flydsl") is None:
         reasons.append("needs FlyDSL")
     return reasons
@@ -367,7 +429,6 @@ class _Built:
         heads: dict,
         cos,
         sin,
-        tp: int,
         device,
         context_len,
         epochs=None,
@@ -378,8 +439,10 @@ class _Built:
         self._layers, self.runtimes, self.heads = layers, runtimes, heads
         # per width, the guard blocks of its runtimes: a step advances them at once
         self.epochs = epochs
-        self.max_rows = TP_MAX_ROWS.get(tp, max(WIDTHS))
         self.max_position = context_len - 1
+        # the launch widths built, and the rows a step runs on them at most
+        self.widths = tuple(sorted({w for w, _ in runtimes}))
+        self.max_rows = self.widths[-1]
         self.check_layers = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1"
         self.cos, self.sin = cos, sin
         self.steps, self.ids = {}, {}
@@ -422,7 +485,7 @@ class _Built:
     ):
         """``DeepseekV2ForCausalLM.forward`` for a routed decode or verify step."""
         lm = self.lm
-        if plan.key.rows > self.max_rows or input_embeds is not None:
+        if input_embeds is not None or plan.key.rows > self.max_rows:
             return type(lm).forward(
                 lm, input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
             )
@@ -448,7 +511,7 @@ class _Built:
 
         start(forward_batch)
         S = plan.key.rows
-        W = _width(S)
+        W = _width(S, self.widths)
         step = self._step(plan, input_ids, positions, forward_batch, S, W)
         h = self.ids[W]
         for i in sorted(self._layers):
@@ -468,7 +531,7 @@ class _Built:
         """The previous launch's output (layer 0: the token ids) in; the launch's
         output out."""
         S = plan.key.rows
-        W = _width(S)
+        W = _width(S, self.widths)
         self._bind(L, kv_dtype=L.ops[W].rt.kv_dtype)
         checking = self.check_layers and not torch.cuda.is_current_stream_capturing()
         if checking:
@@ -501,6 +564,7 @@ class _Built:
         )
 
         pool = get_token_to_kv_pool()
+        # every launch: the getter waits for HiCache's H2D load of the layer
         kv = pool.get_key_buffer(L.i)
         # a layer that reuses the previous top-k keeps no index cache
         idx = pool.get_index_k_with_scale_buffer(L.i) if L.w.index is not None else None
@@ -600,6 +664,14 @@ def _build(model, hf_config, ctx) -> _Built:
     if len(shuffled) != 1:
         raise ValueError("GLM-5.3 monokernel: the layers' FP8 layouts differ")
     fp8_shuffled = shuffled.pop()
+    # Each kind's runtime takes its own layers' form, so the dense layers and the
+    # MoE ones need not agree: GLM-5.2's MXFP4 checkpoint keeps its dense MLPs in
+    # bf16 (copied as block FP8) next to MXFP4 experts. A dense MLP that is itself
+    # MXFP4 is the MXFP4 checkpoint's, whose rows run MXFP4 too.
+    dense_mxfp4 = any(L.w.mxfp4 for L in layers.values() if L.w.dense)
+    native_fp4 = not dense_mxfp4 and any(
+        L.w.mxfp4 for L in layers.values() if not L.w.dense
+    )
     dense = {L.w.dense for L in layers.values() if L.w.dense}
     if len(dense) > 1 or not layers[0].w.dense or layers[0].w.index is None:
         raise ValueError(
@@ -633,12 +705,13 @@ def _build(model, hf_config, ctx) -> _Built:
     # the keys an indexer row scores at most: the served context's, in whole tasks
     tasks = -(-context_len // INDEX_KEYS_PER_TASK)
     max_seq = tasks * INDEX_KEYS_PER_TASK
-    cap = TP_MAX_ROWS.get(tp, max(WIDTHS))
-    widths = sorted({_width(r) for r in ctx.widths if r <= cap})
+    allowed = tp_widths(p.tp_size, native_fp4)
+    cap = max(allowed)
+    widths = sorted({_width(r, allowed) for r in ctx.widths if r <= cap})
     if not widths:
         raise ValueError(
-            f"GLM-5.3 monokernel: TP{tp} runs at most {cap} rows on the kernels, and "
-            f"this server's decode graphs route {sorted(ctx.widths)}"
+            f"GLM-5.3 monokernel: TP{p.tp_size} runs at most {cap} rows on the "
+            f"kernels, and this server's decode graphs route {sorted(ctx.widths)}"
         )
     runtimes, heads = {}, {}
     epochs = {w: Glm53Epochs(len(kinds) + 1, device) for w in widths}
@@ -671,6 +744,11 @@ def _build(model, hf_config, ctx) -> _Built:
                 dense=layers[ids[0]].w.dense,
                 tokens=kind == "embed",
                 vocab_rows=vocab_rows if kind == "embed" else 0,
+                mxfp4=layers[ids[0]].w.mxfp4,
+                # MXFP4 experts on MXFP8 rows (ATOM's layout, the FP4 MFMA): at 6
+                # rows and 64K keys 69 us a shared layer, the bf16 rows' dequant
+                # path 106 us. The MXFP4 checkpoint's own MLPs run MXFP4 rows.
+                native_fp4=native_fp4 and layers[ids[0]].w.mxfp4,
             )
             rt = runtime(key)
             runtimes[w, kind] = rt
@@ -697,6 +775,20 @@ def _build(model, hf_config, ctx) -> _Built:
         for (rw, _), rt in runtimes.items():
             if rw == w:
                 rt.precompile()
+    # SGLang's startup lines list every routed row count (the spec's widths are not
+    # per TP size): say which ones this TP size's launches take
+    fallback = sorted(r for r in ctx.widths if r > cap)
+    logger.info(
+        "monokernel %s: TP%d builds the launches at widths %s; steps of up to %d "
+        "rows run them%s",
+        SPEC.name,
+        p.tp_size,
+        widths,
+        cap,
+        f", and the routed steps of {fallback} rows run SGLang's forward"
+        if fallback
+        else "",
+    )
     return _Built(
         model,
         layers,
@@ -704,7 +796,6 @@ def _build(model, hf_config, ctx) -> _Built:
         heads,
         cos,
         sin,
-        tp,
         device,
         context_len=context_len,
         epochs=epochs,
@@ -716,7 +807,7 @@ SPEC = MonoSpec(
     devices={
         "gfx950": DeviceLimits(widths=ROWS, tp_sizes=TP_SIZES, resident_blocks=BLOCKS)
     },
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
+    features=frozenset({Feature.SPECULATIVE_DECODING, Feature.KV_OFFLOAD}),
     requires=Requirements(
         dtypes=frozenset({"bfloat16"}),
         attention_backends=frozenset({"dsa"}),

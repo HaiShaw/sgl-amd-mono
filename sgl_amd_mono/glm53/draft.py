@@ -91,6 +91,8 @@ SGLANG_READS = {
         "lm_head",
         "logits_processor",
     ),
+    "srt/layers/linear.py": ("ReplicatedLinear", "quant_method", "bias"),
+    "srt/layers/quantization/unquant.py": ("UnquantizedLinearMethod",),
     "srt/models/deepseek_v2.py": (
         "self_attn",
         "attn_mqa",
@@ -104,13 +106,16 @@ SGLANG_READS = {
         "forward_mode",
         "batch_size",
         "input_ids",
-        "is_draft_extend_v2",
-        "is_decode",
         "reuse_dsa_topk_indices",
         "out_cache_loc",
         "sampling_info",
     ),
-    "srt/sampling/sampling_batch_info.py": ("is_all_greedy",),
+    # ForwardMode and CaptureHiddenMode, in forward_batch_info.py before forward_mode.py
+    "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
+        "is_draft_extend_v2",
+        "is_decode",
+    ),
+    "srt/sampling/sampling_batch_info.py": ("facts", "all_greedy"),
     "srt/speculative/*.py": (
         "hidden_states",
         "dsa_topk_indices",
@@ -179,13 +184,32 @@ def _standard_reasons(model, hf_config) -> list[str]:
         reasons.append("needs SGLang's gfx950 fused DSA indexer on the NextN layer")
     if get_parallel().tp_size not in target.TP_SIZES:
         reasons.append(f"TP{get_parallel().tp_size}")
-    if not isinstance(model.model.eh_proj, torch.nn.Linear):
-        reasons.append(f"eh_proj is a {type(model.model.eh_proj).__name__}")
+    # an MXFP4 checkpoint's eh_proj is an unquantized ReplicatedLinear
+    eh = model.model.eh_proj
+    method = type(getattr(eh, "quant_method", None)).__name__
+    if not isinstance(eh, torch.nn.Linear) and not (
+        type(eh).__name__ == "ReplicatedLinear"
+        and method == "UnquantizedLinearMethod"
+        and getattr(eh, "bias", None) is None
+    ):
+        reasons.append(f"eh_proj is a {type(eh).__name__} ({method})")
+    from sgl_amd_mono.glm53.gfx950.weights import experts_reason
+
+    why = experts_reason(model.model.decoder.mlp)
+    if why is not None:
+        reasons.append(f"the NextN experts: {why}")
     return reasons
 
 
 def _is_capturing() -> bool:
     return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
+def _all_greedy(info) -> bool:
+    facts = getattr(info, "facts", None)
+    if facts is None:  # SGLang before sgl-project/sglang#53649
+        return info.is_all_greedy
+    return facts.all_greedy
 
 
 class _Standard:
@@ -211,9 +235,12 @@ class _Draft:
         self.epochs = epochs
         self.cos, self.sin = cos, sin
         self.max_position = max_position
-        # a draft extend's rows at most (whole requests), a draft decode step's
-        self.max_extend = max(w for k, w in ops if k == "index")
-        self.max_decode = max(w for k, w in ops if k == "shared")
+        # the draft extend widths built (whole requests; none if no routed extend
+        # fits the TP size's widths), and a draft decode step's rows at most
+        self.extend_widths = frozenset(w for k, w in ops if k == "index")
+        self.max_extend = max(self.extend_widths, default=0)
+        self.decode_widths = tuple(sorted(w for k, w in ops if k == "shared"))
+        self.max_decode = self.decode_widths[-1]
         self.extend_rows = _tokens_per_request(lm)
         self.rejection_sampling = bool(get_spec().speculative_use_rejection_sampling)
         self.check = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1"
@@ -267,16 +294,20 @@ class _Draft:
         if R < 1:
             return None
         if mode.is_draft_extend_v2():
+            # at the next kernel width, if it is built: at TP2 (width 4 only) a
+            # 1-request extend of 2 draft tokens is 2 rows, and runs SGLang's path
             if n == R * self.extend_rows and n <= self.max_extend:
-                return "index", n
+                W = target._width(n)
+                if W in self.extend_widths:
+                    return "index", W
             return None
         if mode.is_decode() and n == R and n <= self.max_decode:
             # a draft decode that samples its proposal (under rejection sampling, a
             # batch not all greedy) runs SGLang's path
             info = fb.sampling_info
-            if self.rejection_sampling and info is not None and not info.is_all_greedy:
+            if self.rejection_sampling and info is not None and not _all_greedy(info):
                 return None
-            return "shared", target._width(n)
+            return "shared", target._width(n, self.decode_widths)
         return None
 
     def _why_not(self, fb, kind: str) -> Optional[str]:
@@ -329,7 +360,7 @@ class _Draft:
         backend = get_attn_backend().decode_attention_backend_str
         if backend not in DRAFT_ATTENTION_BACKENDS:
             raise ValueError(
-                f"--monokernel-backend: {SPEC.name} needs a draft attention backend "
+                f"monokernel {SPEC.name} needs a draft attention backend "
                 f"in {sorted(DRAFT_ATTENTION_BACKENDS)}, this {mode} step's is "
                 f"{backend!r}"
             )
@@ -544,16 +575,22 @@ def _build(model, hf_config, ctx):
         )
     max_seq = -(-context_len // INDEX_KEYS_PER_TASK) * INDEX_KEYS_PER_TASK
     kv_fp8 = get_model().kv_cache_dtype == "fp8_e4m3"
-    cap = target.TP_MAX_ROWS.get(tp, max(target.WIDTHS))
-    extend_widths = sorted(w for w in ctx.widths if w <= cap)
+    allowed = target.tp_widths(p.tp_size)
+    cap = max(allowed)
+    # SGLang routes every multiple of the draft tokens. A TP size whose widths are
+    # the leading ones extends at any rows up to its cap; one whose widths are not
+    # (TP2 builds width 4 alone) extends at its widths only. The target's
+    # native_fp4 cap does not apply: the NextN layer's experts are not native_fp4
+    # (nextn below)
+    if allowed == tuple(w for w in target.WIDTHS if w <= cap):
+        extend_rows = [r for r in sorted(ctx.widths) if r <= cap]
+    else:
+        extend_rows = [w for w in sorted(ctx.widths) if w in allowed]
+    # as the target's verify steps: rows that are not a kernel width run at the next one
+    extend_widths = sorted({target._width(r) for r in extend_rows})
     # a draft decode step of 5 to 8 rows runs SGLang's path: the NextN shared launch
     # at 8 rows faulted in a kernel check (a process of several launches, not alone)
-    decode_widths = [w for w in target.WIDTHS if w <= min(cap, 4)]
-    if not extend_widths:
-        raise ValueError(
-            f"GLM-5.3 MTP draft: TP{tp} runs at most {cap} rows, and this server's "
-            f"draft extend steps have {sorted(ctx.widths)}"
-        )
+    decode_widths = [w for w in allowed if w <= 4]
     layer = target._Layer(layer_id, decoder, weights)
     shared_w = msgspec.structs.replace(weights, index=None)
     widths = sorted(set(extend_widths) | set(decode_widths))
@@ -585,6 +622,12 @@ def _build(model, hf_config, ctx):
             eh=True,
             tokens=True,
             vocab_rows=eh.emb.shape[0],
+            # the NextN layer's own experts: the target's launches take theirs the
+            # same way, and Glm53LayerOp refuses weights whose mxfp4 is not the
+            # runtime's. Its rows are MXFP4 (``act_fp4``) as the MXFP4 checkpoint's
+            # target is; GLM-5.2 keeps this layer bf16, so mxfp4 is False there.
+            mxfp4=weights.mxfp4,
+            native_fp4=False,
         )
 
     head = head_weights(model, tp, rank, m.shared_head.norm)
@@ -620,7 +663,7 @@ def _build(model, hf_config, ctx):
         "to %d rows run the NextN launches, routed by the spec's wrapper of the "
         "draft's forward; each key logs 'runs the MTP draft step' at its first launch",
         SPEC.name,
-        extend_widths,
+        extend_rows or "no",
         max(decode_widths),
     )
     return draft
@@ -633,7 +676,7 @@ SPEC = MonoSpec(
             widths=target.ROWS, tp_sizes=target.TP_SIZES, resident_blocks=BLOCKS
         )
     },
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
+    features=frozenset({Feature.SPECULATIVE_DECODING, Feature.KV_OFFLOAD}),
     # the launcher checks the target's requirements; the draft-step wrapper checks
     # a draft step's attention backend against these
     requires=Requirements(attention_backends=DRAFT_ATTENTION_BACKENDS),

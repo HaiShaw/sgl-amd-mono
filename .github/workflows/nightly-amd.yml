@@ -1,0 +1,181 @@
+name: Nightly (AMD)
+
+# main on the newest SGLang ROCm image: `common` and one job a nightly model
+# (`nightly` in scripts/ci/models.py; the weekly run adds the `weekly` models), each
+# a list of checks (scripts/ci/README.md has the table: which checks run when).
+# Sunday to Friday the nightly runs server-accuracy on GSM8K, monokernels on,
+# against the monokernel-off reference (an off side of its own when the reference
+# lacks the model's recipe): it catches what a PR that skipped
+# server-accuracy (more than 3 changed model packages) or a new image broke.
+# Saturday's weekly run measures server-speed and every benchmark, monokernels on
+# and off, at every kernel width; its off results become the monokernel-off
+# reference (monokernel_off_ref) the nightly and the PR test read until the next one.
+
+on:
+  schedule:
+    - cron: "17 5 * * 0-5"
+    # weekly: every benchmark
+    - cron: "17 5 * * 6"
+  workflow_dispatch:
+    inputs:
+      weekly:
+        description: "Weekly run: server-speed and server-accuracy (every benchmark), on and off; also rewrites the shared monokernel-off reference, so tick it on main only"
+        type: boolean
+        default: false
+      models:
+        description: "Models to run instead of the nightly set, comma-separated (see scripts/ci/models.py); list common for image-baked-mono-unit-tests, unit-tests and the common kernel-tests"
+        default: ""
+      speed:
+        description: "Add server-speed (main against the monokernel-off reference)"
+        type: boolean
+        default: false
+      image:
+        description: "SGLang ROCm image (default: the newest rocm/sgl-dev v*-rocm10-mi35x-YYYYMMDD)"
+        default: ""
+
+permissions:
+  contents: read
+
+# One nightly at a time on main, and one weekly run (it writes the shared monokernel-off
+# reference). Another dispatch from a branch (a CI change, or a fix the CI bot re-runs) has
+# a group of its own: a group keeps one pending run, and a newer one cancels it, so in the
+# shared group that dispatch would cancel a scheduled nightly waiting there, or be cancelled
+# by the next one. Its jobs wait for the two runners instead.
+concurrency:
+  group: ${{ (github.ref == 'refs/heads/main' || inputs.weekly) && 'nightly-amd' || format('nightly-amd-{0}', github.ref) }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.repository == 'sgl-project/sgl-amd-mono' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.matrix.outputs.mode }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      sha: ${{ steps.matrix.outputs.sha }}
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Matrix
+        id: matrix
+        env:
+          MODELS: ${{ inputs.models }}
+          SPEED: ${{ inputs.speed && '--speed' || '' }}
+          WEEKLY: ${{ github.event.schedule == '17 5 * * 6' || inputs.weekly }}
+        run: |
+          mode=nightly; [[ "$WEEKLY" == true ]] && mode=weekly
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          # [{model, checks}]: the nightly's checks, or the weekly run's
+          matrix="$(python3 scripts/ci/models.py "$mode" --models "$MODELS" $SPEED)"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "matrix: $matrix"
+
+      - name: Image
+        id: image
+        env:
+          IMAGE: ${{ inputs.image }}
+        run: |
+          if [[ -z "$IMAGE" ]]; then
+            tag="$(curl -sfL 'https://hub.docker.com/v2/repositories/rocm/sgl-dev/tags?page_size=100&ordering=last_updated&name=-rocm10-mi35x-' \
+              | jq -r '.results[].name' | grep -E '^v[0-9][0-9A-Za-z.]*-rocm10-mi35x-[0-9]{8}$' \
+              | sort -t- -k4 -r | head -1)"
+            [[ -n "$tag" ]] || { echo "no rocm10 mi35x image found"; exit 1; }
+            IMAGE="rocm/sgl-dev:$tag"
+          fi
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "image: $IMAGE"
+
+  test:
+    needs: plan
+    # `nightly (<model>)` or `weekly (<model>)`, as the PR test's `test (<model>)`;
+    # queue_status.py finds the scheduled nightly's jobs by the `nightly (` prefix.
+    name: ${{ needs.plan.outputs.mode }} (${{ matrix.model }})
+    runs-on: [self-hosted, sgl-amd-mono-mi355x]
+    timeout-minutes: 1440
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      CI_MODE: ${{ needs.plan.outputs.mode }}
+      CI_IMAGE: ${{ needs.plan.outputs.image }}
+      CI_PR_SHA: ${{ needs.plan.outputs.sha }}
+      CI_BASE_SHA: ${{ needs.plan.outputs.sha }}
+      # the weekly run has both sides and every benchmark: allow a day
+      TIME_LIMIT: "23:30:00"
+      RESULTS: /tmp/sgl-amd-mono-ci/${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          path: harness
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+
+      - name: Run on the CI node
+        env:
+          CI_RESULTS: ${{ env.RESULTS }}/${{ matrix.model }}
+        run: bash harness/scripts/ci/slurm_launch.sh "${{ matrix.model }}" "${{ matrix.checks }}"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mono-ci-${{ matrix.model }}
+          path: ${{ env.RESULTS }}/${{ matrix.model }}
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Judge
+        # bash (not the default bash -e) runs with pipefail: a failed check fails
+        # the model's job instead of passing through tee's exit status
+        shell: bash
+        run: |
+          python3 harness/scripts/ci/report.py --results "$RESULTS" --model "${{ matrix.model }}" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Cancel the cluster job
+        if: cancelled()
+        run: scancel --name "sgl-amd-mono-ci-${{ github.run_id }}-${{ matrix.model }}" || true
+
+      - name: Clean up
+        if: always()
+        run: rm -rf "$RESULTS/${{ matrix.model }}"
+
+  report:
+    needs: [plan, test]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # the run's jobs: the report links each job's log
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          path: harness
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # the models the run started: one without a result is reported, not dropped
+          MATRIX: ${{ needs.plan.outputs.matrix }}
+        run: |
+          mkdir -p results
+          for d in artifacts/mono-ci-*; do [[ -d "$d" ]] && mv "$d" "results/${d#artifacts/mono-ci-}"; done
+          rc=0
+          expect="$(jq -r 'map(.model) | join(",")' <<< "$MATRIX")"
+          python3 harness/scripts/ci/report.py --nightly --results results --expect "$expect" \
+            --title "AMD ${{ needs.plan.outputs.mode }} (main)" \
+            --run-url "$RUN_URL" --out report.md > /dev/null || rc=$?
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"

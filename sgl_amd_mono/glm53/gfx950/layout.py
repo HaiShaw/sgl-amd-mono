@@ -37,27 +37,96 @@ HEAD_TILE = 16
 # the NextN entry's pointer-table entries: this rank's eh_proj rows, the enorm and
 # hnorm weights, and (from the tokens) this rank's embedding rows
 EH_ARGS = (8, 9, 10, 11)
+# rows the input projection, the tail and the NextN entry stage in LDS at a time (a
+# sweep); a wider launch runs two sweeps
+SAMPLE_ROWS = 8
+# launches of up to this many rows keep the arena they had before the 12- and 16-row
+# widths (their new rows in the q or reduction region, no expert-slot region, a 3-bit
+# row index, COMPACT_LDS_WORDS), so a change for the wider launches cannot grow theirs
+COMPACT_ROWS = 8
+# gfx950's LDS a workgroup, in words
+LDS_WORDS = 160 * 1024 // 4
+COMPACT_LDS_WORDS = 128 * 1024 // 4
+
+
+def eh_parts(eh_tiles: int) -> int:
+    """The NextN entry's K parts a tile: four (two of each of the e and h_prev halves)
+    when their tasks fit one round of CTAs, else the two halves."""
+    return 4 if 4 * eh_tiles <= BLOCKS else 2
+
+
+def eh_base(eh_tiles: int, with_indexer: bool) -> int:
+    """The NextN entry's first CTA. With the indexer, the CTA past the front's index
+    projection tiles, which are the grid's last CTAs, so CTA 0: those tiles' weights go
+    out at the launch start, not behind an entry task. Else the last CTAs."""
+    if with_indexer:
+        return 0
+    return max(BLOCKS - eh_parts(eh_tiles) * eh_tiles, 0)
+
+
 INDEX_Q_ROWS = INDEX_HEADS * INDEX_DIM
 INDEX_TILE = 16
 INDEX_KEYS_PER_TASK = 64
 # a row's top-k runs on up to this many slices (CTAs), with staging room for this many
 # candidates of the threshold's prefix
 INDEX_SEL_SLICES = 64
+# a selecting thread's keys a round of the paged top-k
+INDEX_SEL_ITEMS = 8
+
+
+def paged_select_lds(slice_keys: int, block_size: int) -> tuple:
+    """The paged top-k selection's X-region words (a CTA selects one row's slice):
+    the slice's ``slice_keys`` radix keys, its block ids, its bins and the digit
+    found, the row's bins, then its keys above the threshold's prefix. Returns
+    (SLICE_KEYS, SBINS, STOT, SALIST); the selection needs SALIST + topk words."""
+    sbins = slice_keys + slice_keys // block_size + 2
+    stot = sbins + 72
+    return slice_keys, sbins, stot, stot + 64
+
+
 INDEX_CAND_STAGE_CAP = 16384
 # radix digits of the sliced top-k; a row has a slice per this many keys (rounded up),
-# at most INDEX_SEL_SLICES
+# up to the slices that let every row of the launch select in one round of the grid,
+# and past that the fewest slices that hold their keys, at most INDEX_SEL_SLICES
 INDEX_SEL_DIGITS = 6
 INDEX_SEL_SLICE_KEYS = 1024
 
 
-def select_slices(bound, minimum=min, maximum=max):
-    """(slices, keys a slice) of a row of ``bound`` keys: runs of the row's keys in
-    position order, none empty (one for an empty row). The kernel calls it on traced
-    Int32 with ``fx.min`` and ``fx.max``, the CPU test on ints."""
+def round_slices(rows: int) -> int:
+    """The most slices a row of a ``rows``-row launch takes while every row's slices
+    fit in one round of the grid."""
+    return min(INDEX_SEL_SLICES, BLOCKS // rows)
+
+
+def slice_keys(
+    index_max_seq: int, rows: int, block_size: int, threads: int, room: int, topk: int
+) -> int:
+    """The radix keys a selecting CTA of a ``rows``-row launch holds, in whole chunks
+    of threads x INDEX_SEL_ITEMS: enough for every row of up to ``index_max_seq``
+    keys to select in one round of the grid, as far as the selection (with its
+    ``topk`` list) fits ``room`` X-region words and its counts 16 bits; at least a
+    row's keys over INDEX_SEL_SLICES slices, for which the X region grows."""
+    chunk = threads * INDEX_SEL_ITEMS
+    least = -(-index_max_seq // INDEX_SEL_SLICES // chunk) * chunk
+    keys = max(-(-index_max_seq // round_slices(rows) // chunk) * chunk, least)
+    while keys > least and (
+        keys >= 1 << 16 or paged_select_lds(keys, block_size)[3] + topk > room
+    ):
+        keys -= chunk
+    assert keys < 1 << 16, "a slice's counts are 16 bits"
+    return keys
+
+
+def select_slices(bound, rows, keys, minimum=min, maximum=max):
+    """(slices, keys a slice) of a row of ``bound`` keys in a ``rows``-row launch whose
+    slices hold ``keys`` keys (``slice_keys``): runs of the row's keys in position
+    order, none empty (one for an empty row). The kernel calls it on traced Int32 with
+    ``fx.min`` and ``fx.max``, the CPU test on ints."""
     n = minimum(
-        (bound + INDEX_SEL_SLICE_KEYS - 1) // INDEX_SEL_SLICE_KEYS, INDEX_SEL_SLICES
+        (bound + INDEX_SEL_SLICE_KEYS - 1) // INDEX_SEL_SLICE_KEYS, round_slices(rows)
     )
-    n = maximum(n, 1)
+    n = maximum(n, (bound + keys - 1) // keys)
+    n = maximum(minimum(n, INDEX_SEL_SLICES), 1)
     return n, (bound + n - 1) // n
 
 
@@ -85,6 +154,10 @@ def fp8_pe_upper_pair_lane(lane):
 
 
 N_QKV_A = QKV_A_ROWS // QKV_A_TILE
+# the front splits each q_a / kv_a tile's K: the first FRONT_K_BIG on the tile's own CTA,
+# the rest on one of the FRONT_SMALL_CTAS CTAs past them (two tiles' rests a CTA)
+FRONT_K_BIG = 4096
+FRONT_SMALL_CTAS = BLOCKS - N_QKV_A
 N_ROW_TILES = HIDDEN // ROW_TILE
 N_ROUTER = N_EXPERTS // ROUTER_TILE
 XQ_BLOCKS = HIDDEN // 128
@@ -129,6 +202,14 @@ def down_x_words(
     )
 
 
+def peer_two_shot(samples: int, tp: int) -> bool:
+    """Whether a launch's TP reduces go through each tile's owner rank (tile % tp),
+    whose region alone holds the tile's partials: one-shot's tp - 1 full pushes
+    saturate XGMI only on long rows."""
+
+    return tp > 1 and samples > (4 if tp > 4 else 8)
+
+
 def dcp_summary_index(source, sample, tile, item, samples, n_uv):
     return ((source * samples + sample) * n_uv + tile) * DCP_SUMMARY_PAIRS + item
 
@@ -171,14 +252,18 @@ def layout(
     tokens: bool = False,
     head_vocab: int = 0,
     eh_tiles: int = 0,
+    act_fp4: bool = False,
 ):
     """Return byte offsets for per-rank scratch and symmetric peer buffers.
+
+    ``act_fp4``: the experts' activations and mid as MXFP4 too, an E8M0 scale a
+    32 values.
 
     ``tokens``: also the layer input's rows, which the token's owner rank pushes
     (``xin``, two slots by launch parity). ``eh_tiles``: the NextN entry's rows of
     ``xin`` instead, which every rank pushes its ``eh_tiles`` 16-column tiles of, and
-    the h_prev halves' partial sums (``ehp``); with ``tokens`` the embedding rows go
-    to ``ein`` (as ``xin``). ``head_vocab``: the tail launch's
+    the partial sums of every K part but a tile's first (``ehp``); with ``tokens``
+    the embedding rows go to ``ein`` (as ``xin``). ``head_vocab``: the tail launch's
     buffers instead, the gathered bf16 logits of a ``head_vocab`` vocabulary (two
     slots)."""
     from sgl_amd_mono.common.guard import FLAG_BYTES
@@ -196,6 +281,8 @@ def layout(
     pair_bytes = 8
     items = [
         ("q_a", samples * Q_LORA * pair_bytes),
+        ("q_a2", samples * Q_LORA * pair_bytes),
+        ("kv_a2", samples * (KV_LORA + PE_DIM) * pair_bytes),
         ("q_an", samples * Q_LORA // 2 * pair_bytes),
         ("kv_a", samples * (KV_LORA + PE_DIM) * pair_bytes),
         ("kvnew", samples * KV_LORA * pair_bytes),
@@ -212,11 +299,24 @@ def layout(
         ("xq", samples * HIDDEN // 4 * pair_bytes),
         (
             "xqs",
-            samples * (XQ_GROUPS if native_fp4_mfma else XQ_BLOCKS) * pair_bytes,
+            samples
+            * (XQ_GROUPS if native_fp4_mfma or act_fp4 else XQ_BLOCKS)
+            * pair_bytes,
         ),
         ("sel", samples * MOE_SLOTS * pair_bytes),
         ("prob", samples * MOE_SLOTS * pair_bytes),
         ("mid", samples * MOE_SLOTS * inter * pair_bytes),
+        # mid's FP8 blocks (four values a pair) and their scales; MXFP4: eight
+        # values a pair, an E8M0 code a 32; MXFP8: an E8M0 a 32
+        ("midq", samples * MOE_SLOTS * inter // 4 * pair_bytes),
+        (
+            "midqs",
+            samples
+            * MOE_SLOTS
+            * inter
+            // (32 if act_fp4 or native_fp4_mfma else 128)
+            * pair_bytes,
+        ),
         ("ugp", BLOCKS * samples * 2 * UG_TILE * pair_bytes),
         ("xqd", samples * HIDDEN * 4),
     ]
@@ -237,9 +337,17 @@ def layout(
                 samples * INDEX_SEL_DIGITS * INDEX_SEL_SLICES * 32 * pair_bytes,
             ),
             ("sel_cand", samples * INDEX_CAND_STAGE_CAP * 2 * pair_bytes),
+            # per row and scoring run, its two slice segments' first-digit counts (64
+            # bins each, two a pair)
+            ("score_hist", samples * BLOCKS * 64 * pair_bytes),
         ]
     if eh_tiles:
-        items += [("ehp", eh_tiles * samples * HEAD_TILE * pair_bytes)]
+        items += [
+            (
+                "ehp",
+                (eh_parts(eh_tiles) - 1) * eh_tiles * samples * HEAD_TILE * pair_bytes,
+            )
+        ]
 
     offset, scratch = 0, {}
     for name, size in items:
@@ -288,19 +396,17 @@ def stage_tasks(
 ):
     """Return ``(stage name, task count)`` pairs in execution order; with ``tokens``
     led by the embedding rows' push, with ``eh_tiles`` by the NextN entry (each tile's
-    e and h_prev halves). With ``head_rows`` (this rank's LM-head rows) the tail's
+    K parts, ``eh_parts``). With ``head_rows`` (this rank's LM-head rows) the tail's
     instead."""
 
     if head_rows:
         return [("lmhead", head_rows // HEAD_TILE), ("gather", BLOCKS)]
     tasks = [("embed", N_ROW_TILES)] if tokens else []
-    tasks += [("eh", 2 * eh_tiles)] if eh_tiles else []
+    tasks += [("eh", eh_parts(eh_tiles) * eh_tiles)] if eh_tiles else []
     tasks += [
-        # with the indexer, the index K and weights projections' 16-row tiles follow
-        (
-            "qkv_a",
-            N_QKV_A + ((INDEX_DIM + INDEX_HEADS) // QKV_A_TILE if with_indexer else 0),
-        ),
+        # every CTA: a tile's K head, two tiles' K rests or, with the indexer, an index
+        # K or weights projection tile
+        ("qkv_a", BLOCKS),
         ("q_norm", samples),
         ("cache", samples),
     ]
@@ -342,6 +448,12 @@ def stage_tasks(
                     BLOCKS,
                     ((MOE_SLOTS * inter // UG_TILE + BLOCKS - 1) // BLOCKS) * BLOCKS,
                 )
+                if samples <= 4
+                # above 4 rows: rounds of 8-intermediate tiles of the shared expert
+                # and of up to every row's routed experts
+                else ((samples * TOP_K + 1) * (inter // 8) + BLOCKS - 1)
+                // BLOCKS
+                * BLOCKS
             ),
         ),
         ("down", HIDDEN // dn_tile(samples, expert_mxfp4)),
@@ -373,30 +485,23 @@ def stage_bases(
         )
     )
     base, acc = {}, 0
-    # q_norm (with each row's cache task) on the first CTAs past qkv_a's, so it polls
-    # from the launch start; q_b after it. split from the CTA past q_b's, so its tiles
-    # land on CTAs freed by qkv_a, the last few on the q_norm CTAs; the cache keeps one
-    # CTA of the sequence after split, so uk (on the q_b CTAs it waits on anyway) and
-    # the later stages keep their CTAs.
-    for name in (
-        "qkv_a",
-        "q_norm",
-        "q_b",
-        "split",
-        "cache",
-        "uk",
-        "uv",
-        "o",
-        "router",
-        "ug",
-        "down",
-    ):
+    # the front takes every CTA (a tile's K head, or two tiles' K rests); q_norm (with
+    # each row's cache task) and q_b follow on the first CTAs, split past q_b's (its
+    # last few on the q_norm CTAs); the cache keeps one CTA of the sequence after
+    # split, so uk (on the q_b CTAs it waits on anyway) and uv keep their CTAs
+    for name in ("qkv_a", "q_norm", "q_b", "split", "cache", "uk", "uv"):
         base[name] = acc % BLOCKS
         acc += 1 if name == "cache" else tasks[name]
     base["cache"] = base["q_norm"]
     # o from split's first CTA: its tasks fill the split CTAs, free once the
     # attention ends
     base["o"] = base["split"]
+    # the MoE stages keep the CTAs of a front of whole tiles
+    acc = N_QKV_A + ((INDEX_DIM + INDEX_HEADS) // QKV_A_TILE if with_indexer else 0)
+    for name in ("q_norm", "q_b", "split", "uk", "uv", "o", "router", "ug", "down"):
+        if name in ("router", "ug", "down"):
+            base[name] = acc % BLOCKS
+        acc += tasks[name] + (1 if name == "split" else 0)
     if with_indexer:
         # q_b occupies exactly half the grid.  Put the second half of index-Q on
         # the complementary CTAs while q_b CTAs reuse their normalized q_lora

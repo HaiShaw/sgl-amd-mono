@@ -13,6 +13,7 @@ kernels' bounds, so DSpark's acceptance with and without the switch is the gate.
 
 from __future__ import annotations
 
+import logging
 import re
 
 import torch
@@ -33,7 +34,10 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     )
 
 from sgl_amd_mono.common.plan import BLOCKS
+from sgl_amd_mono.deepseek_v41 import draft_sampler, fused
 from sgl_amd_mono.deepseek_v41 import spec as target
+
+_LOGGER = logging.getLogger(__name__)
 
 EXPERTS, TOPK, UG_GROUPS = 128, 3, 1  # the draft's route; a FP4 group an ug task
 WINDOW, SWA_WIDTH = 128, 192  # a row's window index slots: the window + the block
@@ -175,8 +179,25 @@ def _load_tensor(copies: dict, model, name: str, tensor: torch.Tensor) -> None:
 class _Draft:
     """One rank's draft monokernels: its runner, each stage's weights, the forward."""
 
-    def __init__(self, lm, runner, stages: list):
-        self.lm, self.runner, self.stages = lm, runner, stages
+    def __init__(self, lm, runner, stages: list, isa: str):
+        self.lm, self.runner, self.stages, self.isa = lm, runner, stages, isa
+        self.seen = set()
+
+    def report(self, key) -> None:
+        """Log each routed step's key in its first graph capture: SGLang reports
+        the target's captured steps, not a draft runner's (sglang#53137)."""
+        if key in self.seen or not torch.cuda.is_current_stream_capturing():
+            return  # the runner's warmup runs, and any recapture
+        self.seen.add(key)
+        _LOGGER.info(
+            "monokernel %s on %s runs %s steps of batch size %d x %d tokens in a "
+            "captured graph",
+            SPEC.name,
+            self.isa,
+            key.forward_mode,
+            key.batch_size,
+            key.tokens_per_request,
+        )
 
     def forward(
         self, plan, input_ids, positions, forward_batch, input_embeds=None, *_, **__
@@ -185,6 +206,7 @@ class _Draft:
         from sglang.kernels.ops.layernorm.mhc import mhc_combine
         from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 
+        self.report(plan.key)
         lm = self.lm
         x = input_embeds
         if x is None:  # ``forward_embed``, from the target's whole table
@@ -195,17 +217,22 @@ class _Draft:
                 )
             x = target.embed(lm.embed_tokens, input_ids).unsqueeze(1)
             x = x.repeat(1, lm.hc_mult, 1)
-        # a stage's post folds into the next stage's K1; the last stage settles its own
+        # a stage's post folds into the next stage's K1, the last stage's into the head's
+        # combine (``fused.post_combine``)
         pending, pre = (None, x, None, None), None
+        fuse = fused.enabled()
         for j, L in enumerate(self.stages):
             out = target._launch(
                 self.runner, L, plan, positions, forward_batch, pending, pre
             )
-            defer = j + 1 < len(self.stages)
+            defer = j + 1 < len(self.stages) or fuse
             x, pre, post = target._boundary_out(L.module, defer, *out)
             pending = post if defer else (None, x, None, None)
-        # mhc_combine widens x on load: no f32 copy first
-        x = mhc_combine(x.flatten(1), pre, lm.hc_mult, x.dtype)
+        if pending[0] is None:
+            # mhc_combine widens x on load: no f32 copy first
+            x = mhc_combine(x.flatten(1), pre, lm.hc_mult, x.dtype)
+        else:
+            _, x = fused.post_combine(self.stages[-1].module, pending, pre, lm.hc_mult)
         return LogitsProcessorOutput(next_token_logits=None, hidden_states=x)
 
 
@@ -239,7 +266,8 @@ def _build(model, hf_config, ctx) -> _Draft:
     for m in widths[start:] + widths[:start]:
         # K1 with and without an owed post; K2 on the window: no index source, no top-k
         runner.precompile(m, k1={(False, False), (True, False)}, k2={(False, False)})
-    return _Draft(model, runner, stages)
+    draft_sampler.install(model, ctx.deadline_s)
+    return _Draft(model, runner, stages, ctx.isa)
 
 
 SPEC = MonoSpec(

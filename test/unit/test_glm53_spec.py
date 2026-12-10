@@ -1,5 +1,5 @@
 """The GLM-5.3 gfx950 monokernel spec on CPU (RFC #43949): the layers its forward
-covers on the GLM-5.3 layer structure, its row routing and TP4 row cap, the keys
+covers on the GLM-5.3 layer structure, its row routing, the keys
 each row of a decode or MTP verify step attends, the MLA cache layout an FP8 launch
 binds, its registry entry, its config and model refusal reasons, a routed step's
 launches and what it hands the logits processor, the first launch's wait deadline,
@@ -7,12 +7,14 @@ the dense MLP's expert slices and the embedding and LM-head shards, and the laye
 check's top-k metric, cache poisoning, tail check and reported outputs.
 SGLang checks its declared requirements, the same way for every spec."""
 
+import contextlib
 import logging
 import math
 import sys
 from types import SimpleNamespace
 from unittest import mock
 
+import msgspec
 import pytest
 import torch
 import triton_interpreter
@@ -39,9 +41,15 @@ GLM53 = SimpleNamespace(
     architectures=["GlmMoeDsaForCausalLM"],
 )
 # the server arguments the spec reads before load: no speculative decoding
-CFG = SimpleNamespace(page_size=None, speculative_algorithm=None)
+NO_OFFLOAD = dict(
+    enable_lmcache=False,
+    enable_flexkv=False,
+    disaggregation_decode_enable_offload_kvcache=False,
+)
+CFG = SimpleNamespace(page_size=None, speculative_algorithm=None, **NO_OFFLOAD)
 # MTP: SGLang's GLM-5.3 default draft chain (NEXTN resolves to EAGLE)
 MTP = SimpleNamespace(
+    **NO_OFFLOAD,
     page_size=None,
     speculative_algorithm="EAGLE",
     speculative_eagle_topk=1,
@@ -93,7 +101,7 @@ class _Lm:
         return "the model's forward"
 
 
-def _built(lm, layers, runtimes, tp=8, context_len=202752, heads=None, epochs=None):
+def _built(lm, layers, runtimes, context_len=202752, heads=None, epochs=None):
     return glm53._Built(
         lm,
         layers,
@@ -101,7 +109,6 @@ def _built(lm, layers, runtimes, tp=8, context_len=202752, heads=None, epochs=No
         heads or {},
         None,
         None,
-        tp,
         "cpu",
         context_len=context_len,
         epochs=epochs,
@@ -111,19 +118,173 @@ def _built(lm, layers, runtimes, tp=8, context_len=202752, heads=None, epochs=No
 KINDS = ("embed", "dense", "index", "shared", "head")
 
 
-def test_a_step_runs_at_the_next_width_and_tp4_takes_four_rows():
+def test_a_step_runs_at_the_next_width():
     # a one-row launch never completes on gfx950: one row runs at width 2
-    assert [glm53._width(r) for r in glm53.ROWS] == [2, 2, 4, 4, 8, 8, 8, 8]
-    # TP4 builds no 8-row launch: a wider step runs the model's own forward
-    runtimes = {(w, k): None for w in (2, 4) for k in KINDS}
-    layers = {i: SimpleNamespace(i=i) for i in range(78)}
+    assert [glm53._width(r) for r in glm53.ROWS] == (
+        [2, 2, 4, 4] + [8] * 4 + [12] * 4 + [16] * 4
+    )
+
+
+def test_tp4_launches_take_12_rows_and_a_wider_step_runs_the_model_s_forward():
+    # TP4's 16 heads a rank: a 16-row launch outgrows the LDS
+    assert glm53.tp_widths(4) == (2, 4, 8, 12) and glm53.tp_widths(8) == glm53.WIDTHS
+    assert [glm53._width(r, glm53.tp_widths(4)) for r in range(1, 13)] == (
+        [2, 2, 4, 4] + [8] * 4 + [12] * 4
+    )
     lm = _Lm()
-    built = _built(lm, layers, runtimes, tp=4)
-    key = registry.ShapeKey(forward_mode="decode", batch_size=5, tokens_per_request=1)
+    runtimes = {(w, k): None for w in glm53.tp_widths(4) for k in KINDS}
+    built = _built(lm, {}, runtimes)
+    assert built.widths == (2, 4, 8, 12) and built.max_rows == 12
+    # 4 requests' MTP3 verify rows, and a decode step of 13 requests
+    for mode, requests, tokens in (("target_verify", 4, 4), ("decode", 13, 1)):
+        key = registry.ShapeKey(
+            forward_mode=mode, batch_size=requests, tokens_per_request=tokens
+        )
+        out = built.forward(registry.Plan(key=key), "ids", "positions", "batch")
+        assert out == "the model's forward"
+    assert len(lm.ran) == 2
+
+
+class _BuildWeights(msgspec.Struct, frozen=True):
+    """A layer's weights as the build reads them."""
+
+    shuffled: bool
+    dense: int
+    index: object
+    mxfp4: bool
+    w_r: object = None
+
+
+class _BuildRuntime:
+    def __init__(self, key, rank, group, device, epochs):
+        self.key = key
+
+    def set_deadline(self, s):
+        pass
+
+    def precompile(self):
+        pass
+
+
+# (TP size, MXFP4 experts on MXFP8 rows (GLM-5.2), the widths built) when SGLang
+# routes 1 to 16 rows
+SPEC_BUILDS = [
+    (8, False, [2, 4, 8, 12, 16]),
+    (4, False, [2, 4, 8, 12]),
+    (8, True, [2, 4, 8, 12]),
+    (4, True, [2, 4, 8, 12]),
+    # TP2 has no NATIVE_FP4_ROWS cap: its one width either way
+    (2, False, [4]),
+    (2, True, [4]),
+]
+
+
+@pytest.mark.parametrize(
+    "tp, native_fp4, widths",
+    SPEC_BUILDS,
+    ids=[f"tp{t}-{'native_fp4' if n else 'fp8'}" for t, n, _ in SPEC_BUILDS],
+)
+def test_the_build_launches_only_the_widths_of_its_tp_size_and_experts(
+    tp, native_fp4, widths
+):
+    from sgl_amd_mono.glm53.gfx950 import runner, weights
+
+    # GLM-5.2: MXFP4 experts next to bf16 dense MLPs (copied as block FP8)
+    config = SimpleNamespace(num_hidden_layers=5)
+    model = _Lm()
+    model.model.layers = [
+        SimpleNamespace(input_layernorm=SimpleNamespace(weight=torch.zeros(1)))
+    ] * 5
+
+    def layer_weights(layer, i, tp, copies):
+        return _BuildWeights(
+            shuffled=True,
+            dense=4 if i < 3 else 0,
+            index="ix" if i < 4 else None,
+            mxfp4=native_fp4 and i >= 3,
+        )
+
+    vocab_rows = 154880 // tp
+    built_keys = []
+    ctx = SimpleNamespace(widths=glm53.ROWS, deadline_s=60.0, copies={})
+    with contextlib.ExitStack() as stack:
+        for p in (
+            mock.patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=SimpleNamespace(
+                    tp_size=tp, tp_rank=0, tp_group=SimpleNamespace(cpu_group=None)
+                ),
+            ),
+            mock.patch(
+                "sglang.srt.runtime_context.get_model",
+                return_value=SimpleNamespace(kv_cache_dtype="auto"),
+            ),
+            mock.patch(
+                "sglang.srt.runtime_context.process_model_config",
+                return_value=SimpleNamespace(context_len=202752),
+            ),
+            mock.patch(
+                "sglang.srt.runtime_context.get_device",
+                return_value=SimpleNamespace(watchdog_timeout=1200),
+            ),
+            mock.patch.object(weights, "layer_weights", layer_weights),
+            mock.patch.object(
+                weights, "rope_tables", lambda *a: (torch.zeros(202752, 1),) * 2
+            ),
+            mock.patch.object(
+                weights, "embedding", lambda *a: torch.zeros(vocab_rows, 1)
+            ),
+            mock.patch.object(
+                weights,
+                "head_weights",
+                lambda *a: SimpleNamespace(w_head=torch.zeros(vocab_rows, 1)),
+            ),
+            mock.patch.object(runner, "Glm53Runtime", _BuildRuntime),
+            mock.patch.object(
+                runner, "Glm53LayerOp", lambda rt, w, n: built_keys.append(rt.key)
+            ),
+            mock.patch.object(runner, "Glm53HeadOp", lambda rt, w: None),
+        ):
+            stack.enter_context(p)
+        built = glm53._build(model, config, ctx)
+    assert list(built.widths) == widths and built.max_rows == widths[-1]
+    assert sorted({k.rows for k in built_keys}) == widths
+    # only the MoE launches take MXFP4 experts on MXFP8 rows
+    moe = [k for k in built_keys if not k.dense]
+    assert moe and all(k.native_fp4 == native_fp4 for k in moe)
+    assert not any(k.native_fp4 for k in built_keys if k.dense)
+    # a step past the widths runs the model's forward
+    key = registry.ShapeKey(
+        forward_mode="decode", batch_size=widths[-1] + 1, tokens_per_request=1
+    )
+    if key.rows <= max(glm53.ROWS):
+        assert built.forward(registry.Plan(key=key), "ids", "pos", "batch") == (
+            "the model's forward"
+        )
+
+
+def test_tp2_runs_steps_of_up_to_four_rows_at_width_four():
+    # TP2 builds width 4 only (its 2-row indexer launch faults); TP4 stops at 12 rows
+    # and TP8 keeps WIDTHS
+    assert glm53.tp_widths(2) == (4,)
+    assert glm53.tp_widths(4) == (2, 4, 8, 12)
+    assert glm53.tp_widths(8) == glm53.WIDTHS
+    assert [glm53._width(r, glm53.tp_widths(2)) for r in (1, 2, 3, 4)] == [4] * 4
+
+
+@pytest.mark.parametrize(
+    "R, tokens", [(5, 1), (8, 1), (2, 4)], ids=["5 decode", "8 decode", "2x4 verify"]
+)
+def test_a_step_past_the_built_widths_runs_the_model_s_forward(R, tokens):
+    # a width-4 build (TP2): SGLang still routes up to 16 rows, and a wider step runs
+    # SGLang's forward
+    lm = _Lm()
+    built = _built(lm, {}, {(4, k): None for k in KINDS})
+    assert built.widths == (4,) and built.max_rows == 4
+    mode = "decode" if tokens == 1 else "target_verify"
+    key = registry.ShapeKey(forward_mode=mode, batch_size=R, tokens_per_request=tokens)
     out = built.forward(registry.Plan(key=key), "ids", "positions", "batch")
-    assert out == "the model's forward"
-    assert lm.ran == [("ids", "positions", "batch", None, None)]
-    assert _built(lm, layers, runtimes, tp=8).max_rows == 8
+    assert out == "the model's forward" and len(lm.ran) == 1
 
 
 def test_a_step_from_embeddings_runs_the_model_s_forward():
@@ -300,6 +461,22 @@ def test_the_layer_check_poisons_only_this_steps_index_scales():
     assert torch.equal(pages[:, values], before[:, values])
 
 
+@pytest.mark.parametrize(
+    "offload, refused",
+    [
+        (None, False),
+        ("enable_lmcache", True),
+        ("enable_flexkv", True),
+        ("disaggregation_decode_enable_offload_kvcache", True),
+    ],
+)
+def test_hicache_is_the_kv_offload_served(offload, refused):
+    assert registry.Feature.KV_OFFLOAD in glm53.SPEC.features
+    cfg = SimpleNamespace(**{**vars(MTP), **({offload: True} if offload else {})})
+    reasons = glm53._config_disable_reasons(cfg, GLM53)
+    assert reasons == (["KV offload other than HiCache"] if refused else [])
+
+
 def test_config_reasons_name_each_mismatch():
     assert glm53._config_disable_reasons(CFG, GLM53) == []
     other = SimpleNamespace(
@@ -317,16 +494,131 @@ def test_config_reasons_name_each_mismatch():
     assert "index_topk_freq" in text
     assert "MoE" in text
     assert "--page-size 1" in text
-    assert "FP8 block-128" in text
+    assert "MXFP4 checkpoint" in text
     assert "RoPE 'yarn'" in text
+    fp4 = {"dtype": "fp4", "qscheme": "per_group", "group_size": 32}
+    quant = {
+        "quant_method": "quark",
+        "global_quant_config": {
+            "weight": {**fp4, "is_dynamic": False},
+            "input_tensors": {**fp4, "is_dynamic": True},
+        },
+    }
+    mxfp4 = SimpleNamespace(**{**vars(GLM53), "quantization_config": quant})
+    assert glm53._config_disable_reasons(CFG, mxfp4) == []
+    int8 = {**quant, "global_quant_config": {"weight": {"dtype": "int8"}}}
+    other = SimpleNamespace(**{**vars(GLM53), "quantization_config": int8})
+    assert "MXFP4 checkpoint" in " ".join(glm53._config_disable_reasons(CFG, other))
+    bf16 = SimpleNamespace(**{**vars(GLM53), "quantization_config": {}})
+    assert "FP8 block-128" in " ".join(glm53._config_disable_reasons(CFG, bf16))
+
+
+# amd/GLM-5.2-MXFP4's global_quant_config (the fields the spec reads)
+MXFP4 = {
+    "dtype": "fp4",
+    "qscheme": "per_group",
+    "group_size": 32,
+    "scale_format": "e8m0",
+    "is_dynamic": False,
+}
+MXFP4_INPUTS = {**MXFP4, "is_dynamic": True}
+
+
+def test_glm52s_quark_mxfp4_checkpoint_is_served():
+    quark = {
+        "quant_method": "quark",
+        "global_quant_config": {"weight": MXFP4, "input_tensors": MXFP4_INPUTS},
+        "layer_quant_config": {},
+    }
+    glm52 = SimpleNamespace(**{**vars(GLM53), "quantization_config": quark})
+    assert glm53._config_disable_reasons(CFG, glm52) == []
+    fp8_inputs = {**MXFP4_INPUTS, "dtype": "fp8_e4m3"}
+    other = {
+        **quark,
+        "global_quant_config": {"weight": MXFP4, "input_tensors": fp8_inputs},
+    }
+    glm52 = SimpleNamespace(**{**vars(GLM53), "quantization_config": other})
+    reasons = " ".join(glm53._config_disable_reasons(CFG, glm52))
+    assert "needs the MXFP4 checkpoint" in reasons
+
+
+def _mxfp4_moe(shuffled=True, scale_dims=3):
+    # zeros, not empty: a failing assertion prints these, and the CI compares it
+    w13 = torch.zeros(257, 4, 8, dtype=torch.uint8)
+    if shuffled:
+        w13.is_shuffled = True
+    scale = torch.zeros((257, 4, 1)[3 - scale_dims :], dtype=torch.uint8)
+    runner = SimpleNamespace(runner_backend=MoeRunnerBackend.AITER)
+    return SimpleNamespace(
+        experts=SimpleNamespace(
+            w13_weight=w13,
+            w13_weight_scale=scale,
+            moe_runner_config=SimpleNamespace(activation="silu"),
+            quant_method=SimpleNamespace(runner=runner),
+        )
+    )
+
+
+def test_mxfp4_experts_are_read_only_in_aiters_a4w4_layout():
+    from sgl_amd_mono.glm53.gfx950.weights import experts_reason, is_mxfp4_experts
+
+    assert is_mxfp4_experts(_mxfp4_moe())
+    assert experts_reason(_mxfp4_moe()) is None
+    assert "shuffled" in experts_reason(_mxfp4_moe(shuffled=False))
+    assert "GU-interleaved" in experts_reason(_mxfp4_moe(scale_dims=2))
+
+
+def _aiter_shuffle():
+    """AITER's (16, 16) shuffle (CPU torch); skipped where AITER does not import."""
+    try:
+        from aiter.ops.shuffle import shuffle_weight
+    except Exception as e:  # noqa: BLE001 - no AITER, or no ROCm to import it on
+        pytest.skip(f"AITER does not import: {type(e).__name__}: {e}")
+    return shuffle_weight
+
+
+@pytest.mark.parametrize("shape", [(1, 64, 256), (3, 512, 6144)])
+def test_unshuffle_bf16_inverts_aiter_shuffle(shape):
+    # GLM-5.2's bf16 NextN experts: SGLang shuffles them in place for AITER's CK MoE
+    from sgl_amd_mono.glm53.gfx950.weights import _unshuffle_bf16
+
+    w = torch.randn(shape, generator=torch.Generator().manual_seed(0)).bfloat16()
+    shuffled = _aiter_shuffle()(w.clone(), (16, 16))
+    assert not torch.equal(shuffled, w)
+    assert torch.equal(_unshuffle_bf16(shuffled), w)
+
+
+@pytest.mark.parametrize("rows,cols,bc", [(2624, 6144, 128), (1024, 192, 64)])
+def test_block_quant_pads_and_keeps_each_block_within_half_an_fp8_step(rows, cols, bc):
+    # 2,624 fused_qkv_a rows pad to 21 blocks; W_UK takes 128 x 64 blocks
+    from sgl_amd_mono.glm53.gfx950.weights import _block_quant
+
+    g = torch.Generator().manual_seed(rows)
+    w = (torch.randn(rows, cols, generator=g) * 2e-2).bfloat16()
+    w[:128, :bc] = 0
+    q, scale = _block_quant(w, 128, bc)
+    assert q.dtype == torch.float8_e4m3fn and tuple(q.shape) == (rows, cols)
+    assert tuple(scale.shape) == (-(-rows // 128), cols // bc)
+    s = scale.repeat_interleave(128, 0)[:rows].repeat_interleave(bc, 1)
+    deq = q.float() * s
+    assert torch.equal(deq[:128, :bc], torch.zeros(128, bc))
+    # E4M3's step is 32 at its top binade [256, 448]; ties land on 16 up to f32 scales
+    assert ((deq - w.float()).abs() <= 16 * s * (1 + 1e-4)).all()
+
+
+def test_a_bf16_dense_mlp_is_copied_not_refused():
+    from sgl_amd_mono.glm53.gfx950.weights import dense_reason
+
+    assert dense_reason(_dense_layer(dtype=torch.bfloat16), 8) is None
 
 
 def _linear(shuffled=True):
     # SGLang marks only the block-FP8 linears it rewrote into AITER's layout
     if not shuffled:
-        return SimpleNamespace(weight=SimpleNamespace())
+        return SimpleNamespace(weight=SimpleNamespace(dtype=torch.float8_e4m3fn))
     return SimpleNamespace(
-        aiter_bpreshuffled=True, weight=SimpleNamespace(is_shuffled=True)
+        aiter_bpreshuffled=True,
+        weight=SimpleNamespace(is_shuffled=True, dtype=torch.float8_e4m3fn),
     )
 
 
@@ -371,7 +663,7 @@ def _dense_layer(indexer=True, inter=DENSE_TP8, dtype=torch.float8_e4m3fn):
     layer = _layer(indexer=indexer)
     layer.mlp = SimpleNamespace(
         gate_up_proj=_fp8_linear(2 * inter, HIDDEN, dtype),
-        down_proj=_fp8_linear(HIDDEN, inter),
+        down_proj=_fp8_linear(HIDDEN, inter, dtype),
     )
     return layer
 
@@ -428,11 +720,11 @@ def test_model_reasons(tp8):
     good = _layers()
     assert glm53._model_disable_reasons(_model(good), GLM53, {}) == []
     bad = list(good)
-    bad[5] = _layer(experts_dtype=torch.bfloat16)
+    bad[5] = _layer(experts_dtype=torch.float16)
     bad[9] = _layer(n_experts=256)
     bad[0] = _dense_layer(indexer=False)
     reasons = " | ".join(glm53._model_disable_reasons(_model(bad), GLM53, {}))
-    assert "layer 5: needs block-FP8 experts" in reasons
+    assert "layer 5: needs block-FP8, MXFP4 or bf16 experts" in reasons
     assert "layer 9: needs the shared expert fused" in reasons
     # layer 0 runs the indexer: the MoE layers before the first indexer one read its
     # top-k (and layers 1 and 2 recompute it)
@@ -450,8 +742,8 @@ def test_model_reasons_of_the_tail_the_embedding_and_the_dense_layers(tp8, monke
     monkeypatch.setattr(tp8, "head_weights", refuse("an fp8 LM head"))
     monkeypatch.setattr(tp8, "embedding", refuse("padded rows"))
     layers = _layers()
-    # a bf16 dense MLP; 1,600 intermediates a rank, not slices of the experts' 256
-    layers[1] = _dense_layer(dtype=torch.bfloat16)
+    # an fp16 dense MLP; 1,600 intermediates a rank, not slices of the experts' 256
+    layers[1] = _dense_layer(dtype=torch.float16)
     layers[2] = _dense_layer(inter=1600)
     lp = _lp(
         use_attn_tp_group=True,
@@ -571,6 +863,52 @@ def test_the_dense_mlp_is_copied_as_expert_slices(shuffled):
         _dense_mlp(mlp, 0, inter, {})
 
 
+def test_the_mxfp4_dense_mlp_is_copied_as_expert_slices():
+    # An MXFP4 dense MLP (row-major E2M1 bytes, an E8M0 a 32) as the experts'
+    # slices in AITER's MoE layouts: slice e's gate and up rows, then down's matching
+    # K columns, as (16, 16) bytes and e8m0_shuffle'd codes
+    fp4_utils = pytest.importorskip("aiter.utility.fp4_utils")
+    from sgl_amd_mono.glm53.gfx950.config import HIDDEN
+    from sgl_amd_mono.glm53.gfx950.weights import _dense_mxfp4
+
+    inter, n, di = 256, 6, DENSE_TP8
+    g = torch.Generator().manual_seed(0)
+
+    def u8(*shape):
+        return torch.randint(0, 256, shape, generator=g, dtype=torch.uint8)
+
+    gu, s_gu, dn, s_dn = (
+        u8(2 * di, HIDDEN // 2),
+        u8(2 * di, HIDDEN // 32),
+        u8(HIDDEN, di // 2),
+        u8(HIDDEN, di // 32),
+    )
+    mlp = SimpleNamespace(
+        gate_up_proj=SimpleNamespace(weight=gu, weight_scale=s_gu),
+        down_proj=SimpleNamespace(weight=dn, weight_scale=s_dn),
+    )
+    copies = {}
+    w_ug, c_ug, w_dn, c_dn, slices = _dense_mxfp4(mlp, 0, inter, copies)
+    assert slices == n and len(copies) == 4
+    assert w_ug.shape == (n, 2 * inter, HIDDEN // 2)
+    assert w_dn.shape == (n, HIDDEN, inter // 2)
+    for e in range(n):
+        rows = slice(e * inter, (e + 1) * inter)
+        ug = torch.cat([gu[rows], gu[di:][rows]])
+        assert torch.equal(check.unshuffle(w_ug[e]), ug)
+        assert torch.equal(
+            check.unshuffle(w_dn[e]), dn[:, e * inter // 2 :][:, : inter // 2]
+        )
+        s = torch.cat([s_gu[rows], s_gu[di:][rows]])
+        assert torch.equal(c_ug[e], fp4_utils.e8m0_shuffle(s))
+        s = s_dn[:, e * inter // 32 :][:, : inter // 32].contiguous()
+        assert torch.equal(c_dn[e], fp4_utils.e8m0_shuffle(s))
+    # SGLang's ASM GEMM layout refuses
+    mlp.gate_up_proj.use_aiter_asm_fp4_gemm = True
+    with pytest.raises(ValueError, match="row-major Triton"):
+        _dense_mxfp4(mlp, 0, inter, {})
+
+
 def _vocab_module(tp, rank=1, padding=0, added=0, method="UnquantizedEmbeddingMethod"):
     from sgl_amd_mono.glm53.gfx950.config import HIDDEN
 
@@ -661,6 +999,37 @@ def test_the_dense_check_reads_the_launch_s_o_proj_partials():
         # (epoch x 3 + layer) & 1 picks slot 0 for (4, 0) and (5, 1), slot 1 for (4, 1)
         want = parts.view(torch.bfloat16).float().view(tp, width, HIDDEN)[:, :S].sum(0)
         assert torch.equal(got, want), (epoch, layer)
+
+
+def test_the_dense_check_reads_owner_rank_partials_on_long_rows(monkeypatch):
+    # above 4 rows at TP8 only tile t's owner rank t % 8 holds the tile's partials;
+    # the other ranks' regions hold the owner's result (NaN here)
+    import sglang.srt.distributed.communication_op as comm
+
+    from sgl_amd_mono.glm53.gfx950.config import HIDDEN
+    from sgl_amd_mono.glm53.gfx950.tiles import ROW_TILE
+
+    tp, width, S = 8, 8, 5
+    monkeypatch.setattr(comm, "tensor_model_parallel_all_reduce", lambda t: t)
+    parts = torch.randn(tp, width, HIDDEN).bfloat16()
+    owner = torch.arange(HIDDEN) // ROW_TILE % tp
+    total = torch.zeros(S, HIDDEN)
+    for rank in range(tp):
+        held = torch.where(owner == rank, parts, float("nan")).view(torch.int32)
+        slot = torch.stack([held.view(-1), torch.full_like(held.view(-1), 7)], 1)
+        rt = SimpleNamespace(
+            epoch=torch.tensor([0]),
+            key=SimpleNamespace(tp=tp, launches_per_step=1),
+            width=width,
+            rank=rank,
+            sy={"attn": 0, "_part_stride": slot.numel() * 4},
+            peer=SimpleNamespace(bytes=slot.view(torch.uint8).view(-1)),
+        )
+        total += check.launch_o_proj(SimpleNamespace(rt=rt, layer=0), S)
+    want = torch.zeros(S, HIDDEN)
+    for part in parts[:, :S].float():
+        want += part
+    assert torch.equal(total, want)
 
 
 def test_the_tail_check_catches_a_wrong_final_norm(monkeypatch, caplog):

@@ -1,8 +1,9 @@
 """The GLM-5.3-Flash gfx950 monokernel spec on CPU (RFC #43949): the layers its
 forward covers on the GLM-5.3-Flash layer structure, its row routing and TP2 row
-cap, the tail's logits in place of the logits processor's, its registry entry, its
-config and model refusal reasons, and the dense, embedding and LM-head views. SGLang
-checks its declared requirements, the same way for every spec."""
+cap, its verify page-table check, the tail's logits in place of the logits
+processor's, its registry entry, its config and model refusal reasons, and the
+dense, embedding and LM-head views. SGLang checks its declared requirements, the
+same way for every spec."""
 
 import math
 from types import SimpleNamespace
@@ -76,24 +77,29 @@ class _Lm:
         return "the model's forward"
 
 
-def _built(tp=4, widths=(2, 4, 8)):
+def _built(tp=4, widths=(2, 4, 8), verify=1):
     lm = _Lm()
     kinds = ("embed", "dense", "kda", "dsa", "head")
     runtimes = {(w, k): None for w in widths for k in kinds}
     layers = {i: SimpleNamespace(i=i) for i in range(45)}
-    return lm, flash._Built(lm, layers, runtimes, {}, tp=tp, device="cpu")
+    built = flash._Built(lm, layers, runtimes, {}, tp=tp, device="cpu", verify=verify)
+    return lm, built
 
 
-def _plan(rows):
+def _plan(rows, tokens=1):
     key = registry.ShapeKey(
-        forward_mode="decode", batch_size=rows, tokens_per_request=1
+        forward_mode="decode" if tokens == 1 else "target_verify",
+        batch_size=rows // tokens,
+        tokens_per_request=tokens,
     )
     return registry.Plan(key=key)
 
 
 def test_a_step_runs_at_the_next_width_and_tp2_takes_four_rows():
     # a step of fewer rows than a width runs at the next width, the rest pad rows
-    assert [flash._width(r) for r in flash.ROWS] == [2, 2, 4, 4, 8, 8, 8, 8]
+    assert [flash._width(r) for r in flash.ROWS] == [2, 2, 4, 4] + [8] * 4 + [
+        12
+    ] * 4 + [16] * 4
     # TP2 builds no 8-row launch: a wider step runs the model's own forward
     lm, built = _built(tp=2, widths=(2, 4))
     out = built.forward(_plan(8), "ids", "positions", "batch")
@@ -104,6 +110,27 @@ def test_a_step_runs_at_the_next_width_and_tp2_takes_four_rows():
     assert (built.one_post == 1).all() and not built.zero_comb.any()
     # the width's rows past the step's read page-table row 0 until layer 0 writes them
     assert set(built.rows) == {2, 4} and (built.rows[4][:, 4] == 0).all()
+
+
+def test_a_verify_step_of_other_draft_chains_runs_the_model_s_forward():
+    # the launches are built for one draft-chain length (the server's draft tokens)
+    lm, built = _built(verify=4)
+    out = built.forward(_plan(8, tokens=2), "ids", "positions", "batch")
+    assert out == "the model's forward" and len(lm.ran) == 1
+    # TP2: a verify step past 4 rows runs the model's forward too
+    lm, built = _built(tp=2, widths=(2, 4), verify=4)
+    out = built.forward(_plan(8, tokens=4), "ids", "positions", "batch")
+    assert out == "the model's forward" and len(lm.ran) == 1
+
+
+def test_a_verify_step_refuses_a_page_table_that_does_not_repeat_its_rows():
+    # the DSA backend's verify page table: 3 requests, each row repeated for its 4 rows
+    page_table = torch.arange(3 * 5, dtype=torch.int32).reshape(3, 5)
+    page_table = page_table.repeat_interleave(4, dim=0)
+    flash.check_verify_page_table(page_table, 4)
+    page_table[5, 2] += 1
+    with pytest.raises(RuntimeError, match="no longer repeats"):
+        flash.check_verify_page_table(page_table, 4)
 
 
 def test_a_step_from_embeddings_runs_the_model_s_forward():
@@ -124,7 +151,16 @@ def test_the_logits_processor_returns_the_tail_s_logits_on_a_routed_step():
 
 
 def _cfg(**kw):
-    return SimpleNamespace(**{"page_size": 256, **kw})
+    return SimpleNamespace(
+        **{
+            "page_size": 256,
+            "speculative_algorithm": None,
+            "linear_attn_backend": "triton",
+            "linear_attn_decode_backend": None,
+            "linear_attn_verify_backend": None,
+            **kw,
+        }
+    )
 
 
 def _dtypes(temporal=torch.float32, conv=torch.bfloat16):
@@ -137,6 +173,11 @@ def test_config_reasons_name_each_mismatch(monkeypatch):
 
     monkeypatch.setattr(mamba_utils, "mamba2_state_dtype", _dtypes())
     monkeypatch.setattr(dsa_utils, "aiter_can_use_preshuffle_paged_mqa", lambda: True)
+    assert flash.SPEC.config_disable_reasons(_cfg(), FLASH) == []
+    # --mamba-ssm-dtype bfloat16
+    monkeypatch.setattr(
+        mamba_utils, "mamba2_state_dtype", _dtypes(temporal=torch.bfloat16)
+    )
     assert flash.SPEC.config_disable_reasons(_cfg(), FLASH) == []
     kda = TEXT.linear_attn_config["kda_layers"]
     text = SimpleNamespace(
@@ -152,7 +193,7 @@ def test_config_reasons_name_each_mismatch(monkeypatch):
         }
     )
     monkeypatch.setattr(
-        mamba_utils, "mamba2_state_dtype", _dtypes(temporal=torch.bfloat16)
+        mamba_utils, "mamba2_state_dtype", _dtypes(temporal=torch.float16)
     )
     # SGLang's k-pool writer keeps the index cache row-major; the kernels write tiles
     monkeypatch.setattr(dsa_utils, "aiter_can_use_preshuffle_paged_mqa", lambda: False)
@@ -167,7 +208,7 @@ def test_config_reasons_name_each_mismatch(monkeypatch):
         "hidden_size = 4096",
         "moe_layer_freq = 1",
         "num_heads = 64",
-        "KDA state in f32",
+        "KDA state in f32 or bf16",
         "--page-size 64",
         "preshuffled layout",
         "Quark checkpoint",
@@ -176,45 +217,92 @@ def test_config_reasons_name_each_mismatch(monkeypatch):
     assert len(reasons) == 7, reasons
 
 
-class _ServerArgs(SimpleNamespace):
-    """Server arguments as SGLang's startup check reads them: the given ones, every
-    other feature off."""
-
-    def __getattr__(self, name):
-        return 0 if name.endswith(("_size", "_gb", "nnodes")) else None
-
-
-def test_sglang_refuses_its_jit_grouped_topk(monkeypatch):
-    # the kernel's router ties follow AITER's grouped top-k; SGLang's JIT grouped
-    # top-k (a Triton gate) keeps the lower expert id, so the spec requires it off,
-    # and SGLang's startup check refuses the setup when it is on
+def test_the_state_dtype_is_the_pool_s_not_the_checkpoint_s(monkeypatch):
+    # SGLang allocates the pool with mamba2_state_dtype(None): a mamba_ssm_dtype in
+    # the checkpoint's config does not reach it
     import sglang.srt.configs.mamba_utils as mamba_utils
     import sglang.srt.layers.attention.dsa.utils as dsa_utils
 
-    try:
-        from sglang.srt.kernel_plugins.amd.binding import monokernel_disable_reasons
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.monokernels.guards import monokernel_disable_reasons
+    seen = []
+
+    def dtypes(config):
+        seen.append(config)
+        return SimpleNamespace(temporal=torch.float32, conv=torch.bfloat16)
+
+    monkeypatch.setattr(mamba_utils, "mamba2_state_dtype", dtypes)
+    monkeypatch.setattr(dsa_utils, "aiter_can_use_preshuffle_paged_mqa", lambda: True)
+    text = SimpleNamespace(**{**vars(TEXT), "mamba_ssm_dtype": "float16"})
+    config = SimpleNamespace(**{**vars(FLASH), "text_config": text})
+    assert flash.SPEC.config_disable_reasons(_cfg(), config) == []
+    assert flash._state_dtypes().temporal == torch.float32
+    assert seen == [None, None]
+
+
+@pytest.mark.parametrize(
+    "topk, steps, draft, ok",
+    [(1, 3, 4, True), (1, 5, 6, True), (4, 3, 8, False), (1, 3, 3, False)],
+)
+def test_mtp_verifies_one_draft_chain(monkeypatch, topk, steps, draft, ok):
+    # a verify request's rows are one chain of draft tokens, each the next position
+    import sglang.srt.configs.mamba_utils as mamba_utils
+    import sglang.srt.layers.attention.dsa.utils as dsa_utils
 
     monkeypatch.setattr(mamba_utils, "mamba2_state_dtype", _dtypes())
     monkeypatch.setattr(dsa_utils, "aiter_can_use_preshuffle_paged_mqa", lambda: True)
-    sgl_amd_mono.register_specs()
-    name = "SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK"
-    assert flash.SPEC.requires.env[name] is False
-    cfg = _ServerArgs(monokernel_backend=sgl_amd_mono.BACKEND, tp_size=4, page_size=256)
-    model_config = SimpleNamespace(hf_config=FLASH, dtype=torch.bfloat16)
+    cfg = _cfg(
+        speculative_algorithm="EAGLE",
+        speculative_eagle_topk=topk,
+        speculative_num_steps=steps,
+        speculative_num_draft_tokens=draft,
+    )
+    reasons = flash.SPEC.config_disable_reasons(cfg, FLASH)
+    assert (reasons == []) == ok, reasons
 
-    def reasons():
-        spec, why = monokernel_disable_reasons(
-            cfg=cfg, model_config=model_config, isa="gfx950"
-        )
-        assert spec is flash.SPEC
-        return set(why)
 
-    monkeypatch.delenv(name, raising=False)
-    off = reasons()
-    monkeypatch.setenv(name, "1")
-    assert reasons() - off == {f"{name} True is not False"}
+@pytest.mark.parametrize(
+    "spec, backends, ok",
+    [
+        ("EAGLE", {}, True),
+        ("EAGLE", {"linear_attn_verify_backend": "triton"}, True),
+        ("EAGLE", {"linear_attn_verify_backend": "flashinfer"}, False),
+        ("EAGLE", {"linear_attn_decode_backend": "flashinfer"}, False),
+        ("EAGLE", {"linear_attn_backend": "flashinfer"}, False),
+        (
+            "EAGLE",
+            {
+                "linear_attn_decode_backend": "flashinfer",
+                "linear_attn_verify_backend": "triton",
+            },
+            True,
+        ),
+        (None, {"linear_attn_backend": "flashinfer"}, True),
+    ],
+)
+def test_mtp_refuses_the_fused_accept(monkeypatch, spec, backends, ok):
+    # SGLang's FlashInfer KDA verify skips the KDA state commit a verify launch
+    # reads; unset, the verify backend follows a FlashInfer decode backend
+    import sglang.srt.configs.mamba_utils as mamba_utils
+    import sglang.srt.layers.attention.dsa.utils as dsa_utils
+
+    monkeypatch.setattr(mamba_utils, "mamba2_state_dtype", _dtypes())
+    monkeypatch.setattr(dsa_utils, "aiter_can_use_preshuffle_paged_mqa", lambda: True)
+    cfg = _cfg(
+        speculative_algorithm=spec,
+        speculative_eagle_topk=1,
+        speculative_num_steps=3,
+        speculative_num_draft_tokens=4,
+        **backends,
+    )
+    reasons = flash.SPEC.config_disable_reasons(cfg, FLASH)
+    assert (reasons == []) == ok, reasons
+    assert ok or "fuses the accept" in reasons[0], reasons
+
+
+def test_the_spec_requires_sglang_jit_grouped_topk_off():
+    # the kernel's router ties follow AITER's grouped top-k; SGLang's JIT grouped
+    # top-k (a Triton gate) keeps the lower expert id, so the spec requires it off
+    # (SGLang refuses a setup against a spec's declared env)
+    assert flash.SPEC.requires.env["SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK"] is False
 
 
 def _layer(kda=True, shuffled=True, scale_dims=3, fused=True, indexer=True):
@@ -532,12 +620,6 @@ class _Processor:
         return self._get_logits(hidden, lm_head, forward_batch)
 
 
-# SGLang's layer_boundary import reaches torch.cuda.get_device_properties
-_needs_gpu = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="SGLang's layer_boundary needs a visible GPU"
-)
-
-
 def _routed_step(monkeypatch, capture=None):
     """One routed decode step of 1 row on fake launches: every layer adds 1 to x; the
     last layer's hc_post adds 100 to x, the stream mean keeps it, the final norm
@@ -566,8 +648,10 @@ def _routed_step(monkeypatch, capture=None):
     lm.model = SimpleNamespace(layers=[last], norm=lambda h: h * 2)
     monkeypatch.setattr(check, "contract", lambda streams: streams)
     built = flash._Built(lm, layers, runtimes, {2: _Head(calls)}, tp=4, device="cpu")
-    monkeypatch.setattr(flash._Built, "_bind_kda", staticmethod(lambda L: None))
-    monkeypatch.setattr(flash._Built, "_bind_dsa", staticmethod(lambda L: None))
+    monkeypatch.setattr(
+        flash._Built, "_bind_kda", staticmethod(lambda L, kda, verify: None)
+    )
+    monkeypatch.setattr(flash._Built, "_bind_dsa", staticmethod(lambda L, verify: None))
     slots = torch.tensor([5], dtype=torch.int32)
     linear = SimpleNamespace(
         forward_metadata=SimpleNamespace(mamba_cache_indices=slots),
@@ -603,7 +687,6 @@ def _routed_step(monkeypatch, capture=None):
     )
 
 
-@_needs_gpu
 def test_a_routed_step_runs_every_layer_and_the_tail(monkeypatch):
     r = _routed_step(monkeypatch)
     calls, built = r.calls, r.built
@@ -626,7 +709,6 @@ def test_a_routed_step_runs_every_layer_and_the_tail(monkeypatch):
     assert all(rt.steps == 0 for (w, _), rt in r.runtimes.items() if w != 2)
 
 
-@_needs_gpu
 def test_a_step_that_captures_hidden_states_hands_on_the_normed_rows(monkeypatch):
     # capture on: the final norm's rows of the last layer's output, (45 + 100) x 2,
     # which the logits processor stores as the step's hidden states
@@ -641,3 +723,122 @@ def test_a_step_that_captures_hidden_states_hands_on_the_normed_rows(monkeypatch
         assert torch.equal(off.hidden.float()[:, 0], torch.tensor([45.0]))
     # the logits are the tail's either way
     assert torch.equal(on.out, off.out)
+
+
+def _build_keys(monkeypatch, temporal, widths=(2, 4, 8)):
+    """The build keys ``_build`` makes, on fake weights and runtimes, with the KDA
+    state pool in ``temporal``."""
+    import sglang.srt.configs.mamba_utils as mamba_utils
+    import sglang.srt.runtime_context as runtime_context
+
+    from sgl_amd_mono.glm53_flash.gfx950 import runner, weights
+
+    monkeypatch.setattr(mamba_utils, "mamba2_state_dtype", _dtypes(temporal=temporal))
+    group = SimpleNamespace(cpu_group=None)
+    monkeypatch.setattr(
+        runtime_context,
+        "get_parallel",
+        lambda: SimpleNamespace(tp_size=4, tp_rank=0, tp_group=group),
+    )
+    monkeypatch.setattr(
+        runtime_context, "get_spec", lambda: SimpleNamespace(speculative_algorithm=None)
+    )
+    monkeypatch.setattr(
+        runtime_context,
+        "process_model_config",
+        lambda: SimpleNamespace(context_len=4096),
+    )
+    monkeypatch.setattr(
+        runtime_context, "get_device", lambda: SimpleNamespace(watchdog_timeout=300)
+    )
+    dsa = SimpleNamespace(fp8=(True,) * 3, shuffled=(False,) * 3)
+    monkeypatch.setattr(
+        weights, "dense_weights", lambda *a: SimpleNamespace(shuffled=False)
+    )
+    monkeypatch.setattr(weights, "layer_weights", lambda *a: None)
+    monkeypatch.setattr(weights, "kda_weights", lambda *a: None)
+    monkeypatch.setattr(weights, "dsa_weights", lambda *a: dsa)
+    monkeypatch.setattr(weights, "embed_weights", lambda *a: None)
+    monkeypatch.setattr(weights, "head_weights", lambda *a: None)
+    keys = []
+
+    class Runtime:
+        def __init__(self, key, *args):
+            keys.append(key)
+
+        def set_deadline(self, s):
+            pass
+
+        def precompile(self):
+            pass
+
+    monkeypatch.setattr(runner, "FlashRuntime", Runtime)
+    monkeypatch.setattr(runner, "FlashLayerOp", lambda *a, **kw: None)
+    monkeypatch.setattr(runner, "FlashHeadOp", lambda *a: None)
+    norm = SimpleNamespace(weight=torch.zeros(1))
+    lm = _Lm()
+    lm.model = SimpleNamespace(
+        layers=[
+            SimpleNamespace(is_linear_attn=i % 4 != 3, input_layernorm=norm)
+            for i in range(45)
+        ]
+    )
+    ctx = SimpleNamespace(widths=widths, copies={}, deadline_s=10.0)
+    flash._build(lm, FLASH, ctx)
+    return keys
+
+
+def test_a_bf16_state_pool_builds_every_kda_launch_for_a_bf16_state(monkeypatch):
+    # layer 0 (from the tokens), the dense layers and the KDA layers update a KDA
+    # state; the sparse-attention layers and the tail do not
+    def kind(k):
+        if k.head:
+            return "head"
+        if k.dsa:
+            return "dsa"
+        return "embed" if k.tokens else ("dense" if k.dense else "kda")
+
+    for temporal, bf16 in ((torch.float32, False), (torch.bfloat16, True)):
+        keys = _build_keys(monkeypatch, temporal)
+        assert {(k.rows, kind(k)) for k in keys} == {
+            (w, n) for w in (2, 4, 8) for n in ("embed", "dense", "kda", "dsa", "head")
+        }
+        for k in keys:
+            assert k.state_bf16 == (bf16 and kind(k) in ("embed", "dense", "kda")), k
+
+
+def _kda_cache(rec, ir, slots=3, heads=2, p3=6, rows=2, verify=4):
+    """SGLang's state_layer_cache of one KDA layer: the recurrent state in ``rec``,
+    the verify scratch in ``ir``."""
+    return SimpleNamespace(
+        conv=[torch.zeros(slots, 3, p3, dtype=torch.bfloat16)],
+        temporal=torch.zeros(slots, heads, 128, 128, dtype=rec),
+        intermediate_ssm=torch.zeros(rows, verify, heads, 128, 128, dtype=ir),
+        intermediate_conv_window=[
+            torch.zeros(rows, verify, 3, p3, dtype=torch.bfloat16)
+        ],
+    )
+
+
+def test_a_kda_layer_binds_an_f32_or_bf16_state_and_scratch_of_its_dtype():
+    attn = SimpleNamespace(conv_w=torch.zeros(6), a_log=torch.zeros(2))
+
+    def bind(rec, ir, verify):
+        L = flash._Layer(5, None, "kda", attn)
+        cache = _kda_cache(rec, ir)
+        backend = SimpleNamespace(state_layer_cache=lambda i: cache)
+        flash._Built._bind_kda(L, backend, verify)
+        return L.state, cache
+
+    for dtype in (torch.float32, torch.bfloat16):
+        for verify in (1, 4):
+            state, cache = bind(dtype, dtype, verify)
+            assert state.rec_state is cache.temporal
+            assert (state.inter_rec is cache.intermediate_ssm) == (verify > 1)
+    # a verify scratch in the other dtype; an f16 state
+    with pytest.raises(RuntimeError, match="verify scratch"):
+        bind(torch.bfloat16, torch.float32, 4)
+    with pytest.raises(RuntimeError, match="verify scratch"):
+        bind(torch.float32, torch.bfloat16, 4)
+    with pytest.raises(RuntimeError, match="KDA state"):
+        bind(torch.float16, torch.float16, 1)

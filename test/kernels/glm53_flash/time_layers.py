@@ -1,19 +1,23 @@
 """Kernel-only time of the GLM-5.3-Flash layer launch, under torchrun (TP 2, 4 or 8):
 
     torchrun --nproc-per-node 4 test/kernels/glm53_flash/time_layers.py \\
-        --kind model --rows 2,4,8 [--pos 2047] [--layers 12] [--row-major]
+        --kind model --rows 2,4,8 [--pos 2047] [--layers 12] [--row-major] [--per-row-moe] \\
+        [--state-bf16]
 
 One HIP graph holds a step of launches, inputs chained layer to layer, every row
 live. Each layer has its own random weights (``check_layer.py``'s, seeded by layer,
 so they stream from HBM as in a served step), its own state or caches, and every
-sparse-attention row sits at position ``--pos``. ``--kind model`` is the served
+sparse-attention row sits at position ``--pos``; with ``--verify L`` (``dsa``) the
+launch is an MTP verify step, rows // L requests whose L rows sit at ``--pos`` ..
+``--pos + L - 1`` on the request's page table. ``--kind model`` is the served
 step: layers 3 to 43 in model order (30 KDA, 11 sparse attention) on one runtime a
 kind; ``--kind full`` the whole served step as the spec builds it: layer 0 from the
 step's tokens, the dense layers 1 and 2, layers 3 to 44, then the tail. ``kda``,
 ``dsa``, ``dense``, ``embed`` (layer 0 from the tokens) and ``head`` (the tail) run
 ``--layers`` launches of one kind; each ``embed`` and ``head`` launch takes the step's
 input, the others the previous launch's output. FP8 projections are read in place (AITER's (16, 16) layout), or row-major with
-``--row-major``. After an eager step and 20 warm-up replays, each of ``--trials``
+``--row-major``. KDA launches keep an f32 recurrent state, or a bf16 one with
+``--state-bf16`` (``FlashBuild.state_bf16``). After an eager step and 20 warm-up replays, each of ``--trials``
 trials replays the graph ``--reps`` times; rank 0 prints per-launch microseconds
 (trial time / (reps x launches)): the median, minimum and maximum over trials, the
 slowest rank's median, and whether every error word stayed clean."""
@@ -30,6 +34,8 @@ import torch.distributed as dist
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import check_layer as cl  # noqa: E402
 
+from sgl_amd_mono.glm53_flash.spec import GROUPED_FROM  # noqa: E402
+
 _GEN = cl._gen
 
 
@@ -45,6 +51,79 @@ def _kinds(args) -> list:
         layers = ["dsa" if i % 4 == 3 else "kda" for i in range(3, 45)]
         return ["embed", "dense", "dense", *layers, "head"]
     return [args.kind] * args.layers
+
+
+def _verify_caches(rows: int, L: int, pos: int, device):
+    """``check_layer``'s verify inputs: rows // L requests of pos + 1 tokens, request
+    r's row j at pos + j, SGLang's verify page table (the request's row for each of
+    its rows), tail rings of 4 + L; rows past the requests are pads."""
+    from msgspec.structs import replace
+
+    from sgl_amd_mono.glm53_flash.gfx950.config import INDEX_DIM, KPOOL
+    from sgl_amd_mono.glm53_flash.gfx950.layout import (
+        ROW_BT,
+        ROW_POOL_SLOT,
+        ROW_POS,
+        ROW_SLOT,
+        ROW_TAIL_SLOT,
+        ROW_WORDS,
+    )
+
+    R = rows // L
+    caches, _, pt = cl.dsa_caches(R, device, [pos + 1] * R)
+    g = cl._gen(11, device)
+    tails = [
+        torch.randn(R + 1, 4 + L, INDEX_DIM, generator=g, device=device).bfloat16()
+        for _ in range(2)
+    ]
+    caches = replace(caches, tail_k=tails[0], tail_g=tails[1])
+    table = torch.full((rows, ROW_WORDS), -1, dtype=torch.int32, device=device)
+    table[:, ROW_BT] = 0
+    for r in range(R):
+        for j in range(L):
+            s = r * L + j
+            slot = cl.kv_slot(pt, r, pos + j)
+            table[s, [ROW_POS, ROW_SLOT, ROW_POOL_SLOT, ROW_TAIL_SLOT]] = torch.tensor(
+                [pos + j, slot, slot // KPOOL, (r + 1) * KPOOL],
+                dtype=torch.int32,
+                device=device,
+            )
+            table[s, ROW_BT] = s
+    return caches, table, pt.repeat_interleave(L, 0).contiguous()
+
+
+def _kda_state(args, rows: int, tp: int, device, verify: int = 1):
+    """``check_layer``'s KDA state, its recurrent state in bf16 with ``--state-bf16``;
+    with ``verify`` L > 1, rows // L requests (slots 1 ..) of L rows each, pads on
+    slot 0, and the verify scratch (a row a request)."""
+    from msgspec.structs import replace
+
+    from sgl_amd_mono.glm53_flash.gfx950.config import KDA_DIM, KDA_HEADS, KDA_PROJ
+
+    if verify == 1:
+        state, idx = cl.kda_state(rows, tp, device)
+    else:
+        R = rows // verify
+        state, _ = cl.kda_state(R, tp, device)
+        P, H = KDA_PROJ // tp, KDA_HEADS // tp
+        state = replace(
+            state,
+            inter_rec=torch.zeros(
+                R + 1, verify, H, KDA_DIM, KDA_DIM, dtype=torch.float32, device=device
+            ),
+            inter_conv=torch.zeros(
+                R + 1, verify, 3, 3 * P, dtype=torch.bfloat16, device=device
+            ),
+        )
+        idx = torch.zeros(rows, dtype=torch.int32, device=device)
+        idx[: R * verify] = torch.arange(
+            1, R + 1, dtype=torch.int32, device=device
+        ).repeat_interleave(verify)
+    if args.state_bf16:
+        state = replace(state, rec_state=state.rec_state.bfloat16())
+        if state.inter_rec is not None:
+            state = replace(state, inter_rec=state.inter_rec.bfloat16())
+    return state, idx
 
 
 def _build(args, kinds: list, rows: int, rank: int, tp: int, group, device):
@@ -68,6 +147,7 @@ def _build(args, kinds: list, rows: int, rank: int, tp: int, group, device):
             launches_per_step=kinds.count(kind),
             inter=GLOBAL_INTER // tp,
             kda=not (dsa or head),
+            state_bf16=args.state_bf16 and not (dsa or head),
             dsa=dsa,
             max_pools=args.max_pools if dsa else 0,
             qkv_shuffled=shuffled and dsa,
@@ -77,6 +157,10 @@ def _build(args, kinds: list, rows: int, rank: int, tp: int, group, device):
             dense_shuffled=shuffled and dense,
             tokens=kind == "embed",
             head=head,
+            grouped=not args.per_row_moe
+            and rows >= GROUPED_FROM
+            and not (dense or head),
+            verify=args.verify if kind in ("kda", "dsa") else 1,
         )
         runtimes[kind] = FlashRuntime(key, rank, group, device)
         runtimes[kind].set_deadline(60.0)
@@ -94,7 +178,7 @@ def _build(args, kinds: list, rows: int, rank: int, tp: int, group, device):
         if kind in ("dense", "embed"):
             ffn = cl.dense_weights(rank, tp, device, shuffled)
             attn = cl.kda_weights(rank, tp, device)
-            state, idx = cl.kda_state(rows, tp, device)
+            state, idx = _kda_state(args, rows, tp, device)
             embedding = cl.embedding(rank, tp, device)[0] if kind == "embed" else None
             op = FlashLayerOp(runtimes[kind], ffn, n, kda=attn, embedding=embedding)
             ops.append(op)
@@ -106,14 +190,17 @@ def _build(args, kinds: list, rows: int, rank: int, tp: int, group, device):
         ffn = cl.ffn_weights(rank, tp, device)
         if kind == "kda":
             attn = cl.kda_weights(rank, tp, device)
-            state, idx = cl.kda_state(rows, tp, device)
+            state, idx = _kda_state(args, rows, tp, device, args.verify)
             ops.append(FlashLayerOp(runtimes[kind], ffn, n, kda=attn))
             extra.append(dict(state=state, state_idx=idx))
         else:
             attn = cl.dsa_weights(rank, tp, device)
             if shuffled:
                 attn = cl.shuffled_copy(attn)
-            caches, table, pt = cl.dsa_caches(rows, device, [args.pos + 1] * rows)
+            if args.verify > 1:
+                caches, table, pt = _verify_caches(rows, args.verify, args.pos, device)
+            else:
+                caches, table, pt = cl.dsa_caches(rows, device, [args.pos + 1] * rows)
             ops.append(FlashLayerOp(runtimes[kind], ffn, n, dsa=attn))
             extra.append(dict(caches=caches, rows=table, page_table=pt))
     cl._gen = _GEN
@@ -174,8 +261,10 @@ def _time(args, rows: int, rank: int, tp: int, group, device) -> None:
     dist.all_gather_object(medians, (median, clean), group=group)
     if rank == 0:
         print(
-            f"TIME kind={args.kind} rows={rows} tp={tp} launches={len(kinds)} "
+            f"TIME kind={args.kind} rows={rows} verify={args.verify} tp={tp} "
+            f"launches={len(kinds)} "
             f"pos={args.pos} fp8={'row-major' if args.row_major else 'in-place'} "
+            f"state={'bf16' if args.state_bf16 else 'f32'} "
             f"us_per_launch median={median:.2f} min={min(per_launch):.2f} "
             f"max={max(per_launch):.2f} "
             f"slowest_rank_median={max(m for m, _ in medians):.2f} "
@@ -209,7 +298,25 @@ def main() -> int:
     ap.add_argument("--pos", type=int, default=2047, help="sparse-attention position")
     ap.add_argument("--max-pools", type=int, default=262144, help="1M-token context")
     ap.add_argument("--row-major", action="store_true", help="row-major FP8 weights")
+    ap.add_argument(
+        "--per-row-moe",
+        action="store_true",
+        help="the per-row MoE at every width, the baseline of the grouped one",
+    )
+    ap.add_argument(
+        "--state-bf16", action="store_true", help="a bf16 KDA recurrent state"
+    )
+    ap.add_argument(
+        "--verify",
+        type=int,
+        default=1,
+        help="kda or dsa: an MTP verify step's rows a request",
+    )
     args = ap.parse_args()
+    assert args.verify == 1 or args.kind in ("kda", "dsa"), (
+        "--verify times kda or dsa launches"
+    )
+    cl.MAX_LEN = max(cl.MAX_LEN, (args.pos + args.verify - 1 + 256) // 256 * 256)
     rank, tp = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     device = torch.device("cuda", torch.cuda.current_device())
